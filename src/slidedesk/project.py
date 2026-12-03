@@ -17,8 +17,8 @@ from PIL import Image
 from pptx import Presentation
 from pptx.slide import Slide as PptxSlide
 
-from . import (convert, db, embeddings, image_embeddings, images, mixed_embeddings,
-               pptx_tools)
+from . import (clipstral_embeddings, convert, db, embeddings, image_embeddings, images,
+               mixed_embeddings, pptx_tools)
 from .models import Deck, Slide
 from .scanner import BackgroundScanner, scan_once
 
@@ -62,6 +62,7 @@ class SlideProject:
     EMBEDDING_MODEL = embeddings.DEFAULT_MODEL
     IMAGE_EMBEDDING_MODEL = image_embeddings.MODEL
     MIXED_VLM_MODEL = mixed_embeddings.VLM_MODEL
+    CLIPSTRAL_MODEL = clipstral_embeddings.MODEL
 
     def __init__(self, folder: str | Path):
         self.folder = Path(folder).expanduser().resolve()
@@ -89,6 +90,7 @@ class SlideProject:
         self._export_number = 0
         self._image_embedding_lock = threading.Lock()
         self._mixed_embedding_lock = threading.Lock()
+        self._clipstral_embedding_lock = threading.Lock()
         self._renderer = images.BackgroundRenderer(self.cache_dir)
 
     # -- indexing -----------------------------------------------------
@@ -108,7 +110,9 @@ class SlideProject:
                 images.delete_cached(pptx_path, len(slide_ids), self.cache_dir)
             with self._conn_lock, self.conn:
                 for table in ("slide_embeddings", "slide_image_embeddings",
-                              "slide_strip_image_embeddings", "slide_mixed_embeddings"):
+                              "slide_strip_image_embeddings", "slide_mixed_embeddings",
+                              "slide_clipstral_text_embeddings",
+                              "slide_clipstral_image_embeddings"):
                     self.conn.executemany(
                         f"DELETE FROM {table} WHERE slide_id = ?", [(i,) for i in slide_ids]
                     )
@@ -276,7 +280,21 @@ class SlideProject:
                 "LEFT JOIN slide_mixed_embeddings e ON e.slide_id = s.id AND e.model = ?",
                 (self._mixed_model_key(),),
             ).fetchall()
+            clipstral_text_done = self.conn.execute(
+                "SELECT COUNT(*) AS c FROM slide_clipstral_text_embeddings WHERE model = ?",
+                (self.CLIPSTRAL_MODEL,),
+            ).fetchone()["c"]
+            clipstral_image_rows = self.conn.execute(
+                "SELECT s.id, e.source_key FROM slides s "
+                "LEFT JOIN slide_clipstral_image_embeddings e "
+                "ON e.slide_id = s.id AND e.model = ?",
+                (self.CLIPSTRAL_MODEL,),
+            ).fetchall()
         keys = self._image_source_keys()
+        clipstral_image_done = sum(
+            row["source_key"] is not None and row["source_key"] == keys.get(row["id"])
+            for row in clipstral_image_rows
+        )
         image_done = sum(
             row["source_key"] is not None and row["source_key"] == keys.get(row["id"])
             for row in image_rows
@@ -292,6 +310,11 @@ class SlideProject:
                        "total": len(image_rows), "embedded": image_done},
             "mixed": {"available": mixed_embeddings.is_available(),
                       "total": len(mixed_rows), "embedded": mixed_done},
+            "clipstral_text": {"available": clipstral_embeddings.is_available(),
+                               "total": total, "embedded": clipstral_text_done},
+            "clipstral_image": {"available": clipstral_embeddings.is_available(),
+                                "total": len(clipstral_image_rows),
+                                "embedded": clipstral_image_done},
         }
 
     def embed_pending(self, limit: int = 20, stop_event: Optional[threading.Event] = None) -> int:
@@ -300,14 +323,19 @@ class SlideProject:
         """
         if not self._embeddings_available():
             return 0
+        return self._embed_texts_pending("slide_embeddings", self.EMBEDDING_MODEL,
+                                         self._embed, "text", limit, stop_event)
+
+    def _embed_texts_pending(self, table: str, model: str, embed, label: str,
+                             limit: int, stop_event) -> int:
+        """Cache `embed(text)` in `table` for slides with text but no vector for `model`."""
         with self._conn_lock:
             rows = self.conn.execute(
-                "SELECT slides.id, slides.text FROM slides "
-                "LEFT JOIN slide_embeddings "
-                "ON slide_embeddings.slide_id = slides.id AND slide_embeddings.model = ? "
-                "WHERE slides.text != '' AND slide_embeddings.slide_id IS NULL "
-                "LIMIT ?",
-                (self.EMBEDDING_MODEL, limit),
+                f"SELECT slides.id, slides.text FROM slides "
+                f"LEFT JOIN {table} e ON e.slide_id = slides.id AND e.model = ? "
+                f"WHERE slides.text != '' AND e.slide_id IS NULL "
+                f"LIMIT ?",
+                (model, limit),
             ).fetchall()
         count = 0
         for row in rows:
@@ -316,10 +344,10 @@ class SlideProject:
             slide = self.slide(row["id"])
             deck = self.deck(slide.deck_id) if slide else None
             if slide and deck:
-                print(f"Computing text embedding: {Path(deck.pptx_path).name}, "
+                print(f"Computing {label} embedding: {Path(deck.pptx_path).name}, "
                       f"slide {slide.index_in_deck + 1}")
             try:
-                vector = self._embed(_text_for_embedding(row["text"])[:1024])
+                vector = embed(_text_for_embedding(row["text"])[:1024])
             except Exception as exc:
                 log.warning("Embedding failed for slide %s: %s", row["id"], exc)
                 continue
@@ -328,11 +356,11 @@ class SlideProject:
                 if current is None or current.text != row["text"]:
                     continue
                 self.conn.execute(
-                    "INSERT INTO slide_embeddings (slide_id, model, vector, updated_at) "
+                    f"INSERT INTO {table} (slide_id, model, vector, updated_at) "
                     "VALUES (?, ?, ?, ?) "
                     "ON CONFLICT(slide_id) DO UPDATE SET "
                     "model=excluded.model, vector=excluded.vector, updated_at=excluded.updated_at",
-                    (row["id"], self.EMBEDDING_MODEL, embeddings.pack_vector(vector), time.time()),
+                    (row["id"], model, embeddings.pack_vector(vector), time.time()),
                 )
                 self.conn.commit()
             count += 1
@@ -394,6 +422,34 @@ class SlideProject:
 
     def _embed_images_pending(self, strip: bool, limit: int, stop_event) -> int:
         table = "slide_strip_image_embeddings" if strip else "slide_image_embeddings"
+        return self._embed_images_into(
+            table, self.IMAGE_EMBEDDING_MODEL, image_embeddings.embed_image, "image",
+            strip, limit, stop_event)
+
+    def embed_clipstral_pending(self, limit: int = 20, stop_event=None) -> int:
+        """Cache Clipstral embeddings of slide images and slide texts.
+
+        One model embeds both modalities into a shared space; the vectors are
+        stored separately in `slide_clipstral_image_embeddings` (regular slide
+        rendering) and `slide_clipstral_text_embeddings`.
+        """
+        if not clipstral_embeddings.is_available():
+            return 0
+        model = self.CLIPSTRAL_MODEL
+        with self._clipstral_embedding_lock:
+            count = self._embed_images_into(
+                "slide_clipstral_image_embeddings", model, clipstral_embeddings.embed_image,
+                "Clipstral image", False, limit, stop_event)
+            if count < limit:
+                count += self._embed_texts_pending(
+                    "slide_clipstral_text_embeddings", model,
+                    lambda text: clipstral_embeddings.embed_text(text, model),
+                    "Clipstral text", limit - count, stop_event)
+        return count
+
+    def _embed_images_into(self, table: str, model: str, embed, label: str, strip: bool,
+                           limit: int, stop_event) -> int:
+        """Cache `embed(image, model)` in `table` for slides whose rendering changed."""
         count = 0
         if True:
             with self._conn_lock:
@@ -406,19 +462,18 @@ class SlideProject:
                 if count >= limit or (stop_event is not None and stop_event.is_set()):
                     break
                 key = keys.get(row["id"])
-                if key is None or (row["model"] == self.IMAGE_EMBEDDING_MODEL
-                                   and row["source_key"] == key):
+                if key is None or (row["model"] == model and row["source_key"] == key):
                     continue
                 slide = self.slide(row["id"])
                 deck = self.deck(slide.deck_id) if slide else None
                 if slide and deck:
-                    print(f"Computing image embedding: {Path(deck.pptx_path).name}, "
+                    print(f"Computing {label} embedding: {Path(deck.pptx_path).name}, "
                           f"slide {slide.index_in_deck + 1}"
                           f"{' (strip layout)' if strip else ''}")
                 try:
                     with (self.slide_image(row["id"], layout=False) if strip
                           else self.slide_image(row["id"])) as image:
-                        vector = image_embeddings.embed_image(image, self.IMAGE_EMBEDDING_MODEL)
+                        vector = embed(image, model)
                 except embeddings.EmbeddingError:
                     # Model/dependency failures affect every slide; retry next pass.
                     raise
@@ -435,7 +490,7 @@ class SlideProject:
                         "(slide_id, model, source_key, vector, updated_at) VALUES (?, ?, ?, ?, ?) "
                         "ON CONFLICT(slide_id) DO UPDATE SET model=excluded.model, "
                         "source_key=excluded.source_key, vector=excluded.vector, updated_at=excluded.updated_at",
-                        (row["id"], self.IMAGE_EMBEDDING_MODEL, key,
+                        (row["id"], model, key,
                          embeddings.pack_vector(vector), time.time()),
                     )
                     self.conn.commit()
@@ -503,8 +558,21 @@ class SlideProject:
         return count
 
     def _similar_cached(self, slide_id: int, image: bool = False, strip: bool = False,
-                        mixed: bool = False, limit: Optional[int] = None) -> List[int]:
-        if mixed:
+                        mixed: bool = False, clipstral: Optional[str] = None,
+                        limit: Optional[int] = None) -> List[int]:
+        """Slide ids ranked by cosine similarity within one embedding cache.
+
+        `clipstral` selects a Clipstral cache: "text" or "image".
+        """
+        if clipstral == "image":
+            table, model, image, strip = ("slide_clipstral_image_embeddings",
+                                          self.CLIPSTRAL_MODEL, True, False)
+        elif clipstral == "text":
+            table, model, image, strip = ("slide_clipstral_text_embeddings",
+                                          self.CLIPSTRAL_MODEL, False, False)
+        elif clipstral is not None:
+            raise ValueError(f"Unknown Clipstral modality: {clipstral!r}")
+        elif mixed:
             # Keyed on the strip-layout rendering that the VLM described.
             table, model, image, strip = "slide_mixed_embeddings", self._mixed_model_key(), True, True
         else:

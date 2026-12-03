@@ -224,6 +224,8 @@ class BackgroundScanner:
             try:
                 count = self.project.embed_images_pending(stop_event=self._stop_event)
                 if count == 0:
+                    count = self.project.embed_clipstral_pending(stop_event=self._stop_event)
+                if count == 0:
                     # The VLM is slow; describe slides once image embeddings are done.
                     count = self.project.embed_mixed_pending(stop_event=self._stop_event)
             except Exception as exc:

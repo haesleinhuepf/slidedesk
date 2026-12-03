@@ -78,6 +78,8 @@ such as "image filtering" and it may find slides about "image processsing", too.
 
 * For "mixed" embeddings, the vision language model [google/gemma-3-4b-it](https://huggingface.co/google/gemma-3-4b-it) writes a short abstract of each slide (rendered without its layout), which is then embedded with the text-embedding model above. Similar-slide suggestions use these embeddings first, followed by image and text embeddings. This model is gated on Hugging Face: accept its license and log in (e.g. `hf auth login`) before first use. It is large and runs slowly without a GPU; slides are described after all image embeddings are computed.
 
+* Slide texts and slide images are additionally embedded with [mistralai/Mistral-Multimodal-Embed-1B](https://huggingface.co/mistralai/Mistral-Multimodal-Embed-1B) ("Clipstral"). One model maps text and images into the same space; the text and image vectors are stored separately. Its model code is downloaded from Hugging Face (`trust_remote_code`), pinned to a reviewed revision (`REVISION` in `clipstral_embeddings.py`). Clipstral embeddings are computed after the CLIP image embeddings and before the mixed embeddings.
+
 * Advanced Search generates editable slide outlines locally with the text-generation small language model [Qwen/Qwen3.5-0.8B](https://huggingface.co/Qwen/Qwen3.5-0.8B). The model is downloaded on first use.
 
 The background worker stores vectors in `slidedesk.db`. 
