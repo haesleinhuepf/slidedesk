@@ -441,7 +441,7 @@
       const status = await res.json();
       const el = document.getElementById("embedding-status");
       el.title = "";
-      const caches = [status, status.clipstral_text, status.clipstral_image]
+      const caches = [status.clipstral_text, status.clipstral_image]
         .filter((cache) => cache && cache.available && cache.enabled);
       const total = caches.reduce((sum, cache) => sum + cache.total, 0);
       const embedded = caches.reduce((sum, cache) => sum + cache.embedded, 0);

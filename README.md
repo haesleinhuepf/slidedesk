@@ -71,26 +71,18 @@ slidedesk /path/to/folder --scan-only --scan-interval 5
 SlideDesk downloads models from Hugging Face on first use, to run them locally
 Hence, it does not need an API key or an OpenAI-compatible server.
 
-* Slide texts are embedded using the [intfloat/multilingual-e5-large-instruct](https://huggingface.co/intfloat/multilingual-e5-large-instruct) model. Thanks to this, you can search for terms 
-such as "image filtering" and it may find slides about "image processsing", too.
-
-* Slide texts and slide images are embedded with [mistralai/Mistral-Multimodal-Embed-1B](https://huggingface.co/mistralai/Mistral-Multimodal-Embed-1B) ("Clipstral"). One model maps text and images into the same space; the text and image vectors are stored separately. Its model code is downloaded from Hugging Face (`trust_remote_code`), pinned to a reviewed revision (`REVISION` in `clipstral_embeddings.py`).
-
-* Advanced Search generates editable slide outlines locally with the text-generation small language model [Qwen/Qwen3.5-0.8B](https://huggingface.co/Qwen/Qwen3.5-0.8B). The model is downloaded on first use.
+* Slide texts and slide images are embedded with [mistralai/Mistral-Multimodal-Embed-1B](https://huggingface.co/mistralai/Mistral-Multimodal-Embed-1B) ("Clipstral"). One model maps text and images into the same space; the text and image vectors are stored separately. Thanks to this, you can search for terms
+such as "image filtering" and it may find slides about "image processing", too. Its model code is downloaded from Hugging Face (`trust_remote_code`), pinned to a reviewed revision (`REVISION` in `clipstral_embeddings.py`).
 
 The background worker stores vectors in `slidedesk.db`. 
 
-Which embeddings are computed and used is configured per project with the gear
-button right of the **Search** button. By default only Clipstral is enabled; the
-slide-text (E5) embedding is off. Disabling an embedding keeps its cached vectors, so
-re-enabling it does not recompute them. With `--no-scan`, newly enabled
-embeddings are not computed.
+With `--no-scan`, embeddings are not computed.
 
 Semantic search uses every enabled embedding that can match a text query
-(Clipstral images and texts, and slide texts) and merges their rankings.
+(Clipstral images and texts) and merges their rankings.
 
 “Show similar slides” presents one list from the enabled embeddings: Clipstral
-image matches first, followed by Clipstral text and slide-text matches,
+image matches first, followed by Clipstral text matches,
 excluding duplicates. Any cache can supply results while the others are still
 being built or unavailable.
 

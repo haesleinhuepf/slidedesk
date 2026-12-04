@@ -36,11 +36,6 @@ EMBEDDING_KINDS = {
         "description": "Mistral multimodal embeddings of slide images and slide text.",
         "query": True,
     },
-    "text": {
-        "label": "Slide text (E5)",
-        "description": "Multilingual text embeddings of the slide text.",
-        "query": True,
-    },
 }
 DEFAULT_ENABLED_EMBEDDINGS = frozenset({"clipstral"})
 _ENABLED_EMBEDDINGS_KEY = "enabled_embeddings"
@@ -79,7 +74,6 @@ def _text_for_embedding(text: str) -> str:
 class SlideProject:
     """Opens or creates a slidedesk project rooted at `folder`."""
 
-    EMBEDDING_MODEL = embeddings.DEFAULT_MODEL
     CLIPSTRAL_MODEL = clipstral_embeddings.MODEL
 
     def __init__(self, folder: str | Path):
@@ -125,8 +119,7 @@ class SlideProject:
             if pptx_path.is_file():
                 images.delete_cached(pptx_path, len(slide_ids), self.cache_dir)
             with self._conn_lock, self.conn:
-                for table in ("slide_embeddings",
-                              "slide_clipstral_text_embeddings",
+                for table in ("slide_clipstral_text_embeddings",
                               "slide_clipstral_image_embeddings"):
                     self.conn.executemany(
                         f"DELETE FROM {table} WHERE slide_id = ?", [(i,) for i in slide_ids]
@@ -269,12 +262,6 @@ class SlideProject:
         return [Slide.from_row(r) for r in rows]
 
     # -- semantic search --------------------------------------------------
-    def _embeddings_available(self) -> bool:
-        return embeddings.is_available()
-
-    def _embed(self, text: str) -> List[float]:
-        return embeddings.embed_local(text, embedding_model=self.EMBEDDING_MODEL)
-
     def enabled_embeddings(self) -> set:
         """Embedding kinds (keys of `EMBEDDING_KINDS`) used for indexing and search.
 
@@ -310,10 +297,7 @@ class SlideProject:
     def embedding_settings(self) -> List[dict]:
         """All embedding kinds with their description and whether they are enabled."""
         enabled = self.enabled_embeddings()
-        available = {
-            "clipstral": clipstral_embeddings.is_available(),
-            "text": self._embeddings_available(),
-        }
+        available = {"clipstral": clipstral_embeddings.is_available()}
         return [
             {"key": key, "label": info["label"], "description": info["description"],
              "query": info["query"], "enabled": key in enabled, "available": available[key]}
@@ -321,14 +305,10 @@ class SlideProject:
         ]
 
     def embedding_status(self) -> dict:
-        """Report text and Clipstral cache coverage without running inference."""
+        """Report Clipstral text and image cache coverage without running inference."""
         with self._conn_lock:
             total = self.conn.execute(
                 "SELECT COUNT(*) AS c FROM slides WHERE text != ''"
-            ).fetchone()["c"]
-            done = self.conn.execute(
-                "SELECT COUNT(*) AS c FROM slide_embeddings WHERE model = ?",
-                (self.EMBEDDING_MODEL,),
             ).fetchone()["c"]
             clipstral_text_done = self.conn.execute(
                 "SELECT COUNT(*) AS c FROM slide_clipstral_text_embeddings WHERE model = ?",
@@ -350,8 +330,6 @@ class SlideProject:
 
         enabled = self.enabled_embeddings()
         return {
-            "available": self._embeddings_available(), "enabled": "text" in enabled,
-            "total": total, "embedded": done,
             "clipstral_text": {"available": clipstral_embeddings.is_available(),
                                "enabled": "clipstral" in enabled,
                                "total": total, "embedded": clipstral_text_done},
@@ -360,15 +338,6 @@ class SlideProject:
                                 "total": len(clipstral_image_rows),
                                 "embedded": current(clipstral_image_rows, keys)},
         }
-
-    def embed_pending(self, limit: int = 20, stop_event: Optional[threading.Event] = None) -> int:
-        """Compute and cache embeddings for up to `limit` slides that don't yet
-        have one for the current model. Returns the number of slides embedded.
-        """
-        if not self._embeddings_available():
-            return 0
-        return self._embed_texts_pending("slide_embeddings", self.EMBEDDING_MODEL,
-                                         self._embed, "text", limit, stop_event)
 
     def _embed_texts_pending(self, table: str, model: str, embed, label: str,
                              limit: int, stop_event) -> int:
@@ -528,12 +497,11 @@ class SlideProject:
                 count += 1
         return count
 
-    def _similar_cached(self, slide_id: int, clipstral: Optional[str] = None,
+    def _similar_cached(self, slide_id: int, clipstral: str,
                         limit: Optional[int] = None) -> List[int]:
         """Slide ids ranked by cosine similarity within one embedding cache.
 
-        `clipstral` selects a Clipstral cache, "text" or "image"; by default the
-        slide-text (E5) cache is used.
+        `clipstral` selects a Clipstral cache, "text" or "image".
         """
         if clipstral == "image":
             table, model, image = ("slide_clipstral_image_embeddings",
@@ -541,10 +509,8 @@ class SlideProject:
         elif clipstral == "text":
             table, model, image = ("slide_clipstral_text_embeddings",
                                    self.CLIPSTRAL_MODEL, False)
-        elif clipstral is not None:
-            raise ValueError(f"Unknown Clipstral modality: {clipstral!r}")
         else:
-            table, model, image = "slide_embeddings", self.EMBEDDING_MODEL, False
+            raise ValueError(f"Unknown Clipstral modality: {clipstral!r}")
         # Bulk keys: one query and one stat per deck instead of per candidate slide.
         keys = self._image_source_keys() if image else None
         with self._conn_lock:
@@ -566,7 +532,7 @@ class SlideProject:
 
     def similar_slides(self, slide_id: int, top_k: int = 16,
                        kinds: Optional[set] = None) -> List[Slide]:
-        """Clipstral image matches, then Clipstral text and slide-text matches.
+        """Clipstral image matches, then Clipstral text matches.
 
         Reserve half the slots for visual matches. Fill unused slots from any
         cache without comparing scores from different embedding spaces. Only the
@@ -584,9 +550,8 @@ class SlideProject:
 
         visual = cached("clipstral", clipstral="image")
         clip_textual = cached("clipstral", clipstral="text")
-        textual = cached("text")
         ids = list(dict.fromkeys(
-            visual[:(top_k + 1) // 2] + visual + clip_textual + textual))[:top_k]
+            visual[:(top_k + 1) // 2] + visual + clip_textual))[:top_k]
         slides = [self.slide(sid) for sid in ids]
         return [s for s in slides if s is not None]
 
@@ -617,9 +582,6 @@ class SlideProject:
         """
         kinds = self.enabled_embeddings() if kinds is None else set(kinds)
         rankings = []
-        if "text" in kinds:
-            rankings.append(self._rank_query(
-                self._embed(query), "slide_embeddings", self.EMBEDDING_MODEL, False, top_k))
         if "clipstral" in kinds:
             query_vector = clipstral_embeddings.embed_text(query, self.CLIPSTRAL_MODEL)
             rankings.append(self._rank_query(

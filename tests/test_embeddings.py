@@ -1,7 +1,10 @@
-import pytest
+from unittest.mock import Mock
 
-from slidedesk import SlideProject
-from slidedesk import embeddings
+import pytest
+from click.testing import CliRunner
+
+from slidedesk import SlideProject, clipstral_embeddings, embeddings
+from slidedesk.cli import main
 
 
 @pytest.mark.parametrize(
@@ -14,15 +17,15 @@ from slidedesk import embeddings
         ("2 < 3 and 5 > 4", "2 < 3 and 5 > 4"),
     ],
 )
-def test_embed_pending_strips_html(tmp_path, monkeypatch, source, expected):
-    monkeypatch.setattr(embeddings, "is_available", lambda: True)
+def test_text_embedding_strips_html(tmp_path, monkeypatch, source, expected):
+    monkeypatch.setattr(clipstral_embeddings, "is_available", lambda: True)
     calls = []
 
-    def embed(text, embedding_model):
-        calls.append((text, embedding_model))
+    def embed(text, model):
+        calls.append((text, model))
         return [1.0, 0.0]
 
-    monkeypatch.setattr(embeddings, "embed_local", embed)
+    monkeypatch.setattr(clipstral_embeddings, "embed_text", embed)
     project = SlideProject(tmp_path)
     try:
         deck_id = project.conn.execute(
@@ -35,9 +38,10 @@ def test_embed_pending_strips_html(tmp_path, monkeypatch, source, expected):
         )
         project.conn.commit()
 
-        assert project.embed_pending() == 1
-        assert calls == [(expected, project.EMBEDDING_MODEL)]
-        assert project.embed_pending() == 0
+        # The deck file does not exist, so only the slide text is embedded.
+        assert project.embed_clipstral_pending() == 1
+        assert calls == [(expected, project.CLIPSTRAL_MODEL)]
+        assert project.embed_clipstral_pending() == 0
     finally:
         project.close()
 
@@ -59,3 +63,15 @@ def test_rank_by_cosine_skips_mismatched_and_empty_vectors():
     assert embeddings.rank_by_cosine([1.0, 0.0, 0.0], blobs) == [1]
     assert embeddings.rank_by_cosine([1.0, 0.0, 0.0], []) == []
     assert embeddings.rank_by_cosine([], blobs) == []
+
+
+def test_cli_uses_default_embeddings(tmp_path, monkeypatch):
+    factory = Mock()
+    app = Mock()
+    monkeypatch.setattr("slidedesk.cli.SlideProject", factory)
+    monkeypatch.setattr("slidedesk.server.app.create_app", Mock(return_value=app))
+    monkeypatch.setattr("slidedesk.cli.subprocess.Popen", Mock())
+    result = CliRunner().invoke(main, [str(tmp_path), "--no-browser"])
+    assert result.exit_code == 0, result.output
+    factory.assert_called_once_with(str(tmp_path))
+    factory.return_value.close.assert_called_once()

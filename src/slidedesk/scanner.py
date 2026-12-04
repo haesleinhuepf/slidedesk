@@ -242,8 +242,6 @@ class BackgroundScanner:
             status["error"] = None
             try:
                 self.project.scan(stop_event=self._stop_event)
-                if "text" in self.project.enabled_embeddings():
-                    self.project.embed_pending(stop_event=self._stop_event)
             except Exception as exc:  # keep the loop alive across transient errors
                 log.exception("Scan failed")
                 status["error"] = str(exc)

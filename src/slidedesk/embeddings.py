@@ -1,34 +1,17 @@
-"""Optional embedding-based semantic search via a local Hugging Face model.
+"""Shared helpers for the local embedding models.
 
-Caches one embedding vector per slide (see `slide_embeddings` table in db.py) so
-that only new/changed slide text needs to be sent to the embedding endpoint;
-searching just embeds the query and compares it against the cached vectors.
+Device selection, the common error type, and packing/ranking of the embedding
+vectors cached per slide in the project DB.
 """
 from __future__ import annotations
 
 import array
 import math
-import threading
 from typing import List, Optional, Sequence
-
-DEFAULT_MODEL = "intfloat/multilingual-e5-large-instruct"
-
-_local_model_cache = {}
-_local_model_lock = threading.Lock()
 
 
 class EmbeddingError(RuntimeError):
-    """Raised when an embedding could not be computed (missing deps/key, API error, ...)."""
-
-
-def is_available() -> bool:
-    """Check whether the local embedding dependencies are installed."""
-    try:
-        import torch
-        import transformers
-    except ImportError:
-        return False
-    return True
+    """Raised when an embedding could not be computed (missing deps, model errors, ...)."""
 
 
 def get_device():
@@ -47,46 +30,6 @@ def get_device():
     except AttributeError:
         # torch module stubbed out (e.g. in tests) without a device API.
         return "cpu"
-
-
-def embed_local(text: str, embedding_model: str = DEFAULT_MODEL) -> List[float]:
-    """Embed `text` using a locally downloaded Hugging Face E5 model."""
-    try:
-        import torch
-        from transformers import AutoModel, AutoTokenizer
-    except ImportError as exc:
-        raise EmbeddingError("The 'torch' and 'transformers' packages are required for embeddings") from exc
-
-    device = get_device()
-    with _local_model_lock:
-        cache_key = (embedding_model, str(device))
-        if cache_key not in _local_model_cache:
-            tokenizer = AutoTokenizer.from_pretrained(embedding_model)
-            # low_cpu_mem_usage would place weights on the "meta" device; disable it
-            # so the model is materialized directly and can be moved with .to(device).
-            model = AutoModel.from_pretrained(
-                embedding_model, dtype=torch.float32, low_cpu_mem_usage=False
-            )
-            # Keep all floating-point parameters and buffers consistent,
-            # including layers whose checkpoint dtype differs from the rest.
-            model.float()
-            model.to(device)
-            model.eval()
-            _local_model_cache[cache_key] = (tokenizer, model)
-        tokenizer, model = _local_model_cache[cache_key]
-
-    inputs = tokenizer(text, return_tensors="pt", truncation=True, max_length=512)
-    inputs = {
-        key: value.to(device) if hasattr(value, "to") else value
-        for key, value in inputs.items()
-    }
-    with torch.inference_mode():
-        outputs = model(**inputs)
-        token_embeddings = outputs.last_hidden_state
-        attention_mask = inputs["attention_mask"].unsqueeze(-1).expand(token_embeddings.size()).float()
-        pooled = (token_embeddings * attention_mask).sum(dim=1) / attention_mask.sum(dim=1).clamp(min=1e-9)
-        normalized = torch.nn.functional.normalize(pooled, p=2, dim=1)
-    return normalized[0].cpu().tolist()
 
 
 def pack_vector(vector: Sequence[float]) -> bytes:
