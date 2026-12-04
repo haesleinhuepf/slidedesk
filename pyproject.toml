@@ -17,6 +17,8 @@ dependencies = [
     "pillow>=10.0.0",
     "click>=8.1",
     "torch>=2.2",
+    "torchvision",
+    "opencv-python-headless",
     "transformers>=4.50,<6",
     "pywin32>=306; sys_platform == 'win32'",
 ]

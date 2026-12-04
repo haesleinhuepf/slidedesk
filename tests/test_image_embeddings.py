@@ -21,6 +21,7 @@ def project(tmp_path, monkeypatch):
             "VALUES (?, ?, ?, ?, ?)", (deck, i, "" if i == 0 else "text", i == 4, None if i == 4 else i + 1),
         )
     project.conn.commit()
+    project.set_enabled_embeddings(["text", "image", "strip_image"])
     monkeypatch.setattr(project, "slide_image", lambda sid: Image.new("RGB", (32, 32)))
     monkeypatch.setattr(image_embeddings, "embed_image", Mock(return_value=[1.0, 0.0]))
     source_key = project._image_source_key
@@ -66,7 +67,7 @@ def test_status_includes_current_vision_coverage(project, monkeypatch, text_avai
     status = client.get("/api/embeddings/status").get_json()
     assert status["available"] is text_available
     assert status["total"] == 4
-    assert status["vision"] == {"available": True, "total": 5, "embedded": 0}
+    assert status["vision"] == {"available": True, "enabled": True, "total": 5, "embedded": 0}
     image_embeddings.embed_image.assert_not_called()
     project.embed_images_pending(limit=2)
     assert client.get("/api/embeddings/status").get_json()["vision"]["embedded"] == 2

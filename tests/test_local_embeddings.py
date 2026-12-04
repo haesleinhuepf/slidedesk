@@ -81,6 +81,7 @@ def test_default_embedding_recomputes_cache(tmp_path, monkeypatch):
             (deck_id, 0, "hello"),
         ).lastrowid
         project.conn.commit()
+        project.set_enabled_embeddings(["text"])
         assert project.embed_pending() == 1
         assert project.embed_pending() == 0
         assert project.embedding_status()["embedded"] == 1

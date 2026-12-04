@@ -4,7 +4,7 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -60,11 +60,17 @@ CREATE TABLE IF NOT EXISTS slide_strip_image_embeddings (
     updated_at REAL NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS slide_mixed_embeddings (
+CREATE TABLE IF NOT EXISTS slide_clipstral_text_embeddings (
+    slide_id INTEGER PRIMARY KEY REFERENCES slides(id) ON DELETE CASCADE,
+    model TEXT NOT NULL,
+    vector BLOB NOT NULL,
+    updated_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS slide_clipstral_image_embeddings (
     slide_id INTEGER PRIMARY KEY REFERENCES slides(id) ON DELETE CASCADE,
     model TEXT NOT NULL,
     source_key TEXT NOT NULL,
-    description TEXT NOT NULL DEFAULT '',
     vector BLOB NOT NULL,
     updated_at REAL NOT NULL
 );
@@ -113,6 +119,8 @@ def connect(db_path: Path) -> sqlite3.Connection:
         conn.execute("ALTER TABLE slides ADD COLUMN user_hidden INTEGER")
     if "source_slide_id" not in columns:
         conn.execute("ALTER TABLE slides ADD COLUMN source_slide_id INTEGER")
+    # Mixed (VLM description) embeddings were removed; drop their cache.
+    conn.execute("DROP TABLE IF EXISTS slide_mixed_embeddings")
     conn.execute(
         "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?)",
         (str(SCHEMA_VERSION),),
