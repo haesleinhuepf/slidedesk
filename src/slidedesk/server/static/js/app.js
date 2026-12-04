@@ -428,9 +428,9 @@
         const pct = Math.min(99, Math.floor(((done + fileFraction) / total) * 100));
         const currentFile = status.current_file || "";
         const imagesText = imagesTotal ? `${imagesDone}/${imagesTotal} images` : "";
-        showStatusProgress(el, `Indexing… ${done}/${total} files`, pct,
-          `Indexing presentations: ${done}/${total} files\n${imagesText}`
-          + (currentFile ? `\nCurrently indexing: ${currentFile}` : ""));
+        showStatusProgress(el, `Caching files… ${done}/${total} files`, pct,
+          `Caching files: ${done}/${total} files\n${imagesText}`
+          + (currentFile ? `\nCurrently caching: ${currentFile}` : ""));
       } else if (status.running && status.last_run_finished && !status.error) {
         // A routine re-scan with nothing to index.
         el.textContent = "Up to date";
