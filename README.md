@@ -18,7 +18,7 @@ pip install slidedesk
 
 * Works on Windows only
 * Requires Microsoft PowerPoint installed (used for copying slides to the clipboard and re-saving exports)
-* Slide images are rendered directly from `.pptx` files by [render-pptx](https://pypi.org/project/render-pptx/); no PDF export or Poppler is needed
+* Slide images are rendered directly from `.pptx` files using [render-pptx](https://pypi.org/project/render-pptx/).
 
 ## Usage
 

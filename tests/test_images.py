@@ -78,8 +78,11 @@ def test_render_deck_skips_cached_slides_and_honours_stop(deck, monkeypatch):
     assert calls == []
 
     images.render_slide_image(deck, 0, cache)
-    images.render_deck(deck, cache)
+    progress = []
+    images.render_deck(deck, cache, on_progress=lambda done, total: progress.append((done, total)))
     assert calls == [[(0, None)], [(1, None)]]
+    # Already cached slides count towards progress too.
+    assert progress == [(1, 2), (2, 2)]
 
 
 def test_render_failure_is_remembered_until_cleared(deck, monkeypatch):

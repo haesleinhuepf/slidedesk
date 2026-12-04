@@ -13,7 +13,7 @@ import logging
 import threading
 from collections import OrderedDict
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 from PIL import Image
 from pptx import Presentation
@@ -69,12 +69,14 @@ def _render_slide(prs, index: int, strip: bool) -> Image.Image:
 
 
 def render_deck(pptx_path: Path, cache_dir: Path, strip: bool = False,
-                stop_event: Optional[threading.Event] = None) -> None:
+                stop_event: Optional[threading.Event] = None,
+                on_progress: Optional[Callable[[int, int], None]] = None) -> None:
     """Render and cache every slide of `pptx_path` that is not cached yet.
 
     Every slide is rendered as if visible, including hidden slides. With `strip`,
     the grayscale strip-layout rendering is produced. Raises RenderError if the
     deck cannot be rendered; the failure is remembered until the file changes.
+    `on_progress(done, total)` is called after each slide, cached ones included.
     """
     key = _source_key(pptx_path, strip)
     if key in _failures:
@@ -82,17 +84,19 @@ def render_deck(pptx_path: Path, cache_dir: Path, strip: bool = False,
     cache_dir.mkdir(parents=True, exist_ok=True)
     try:
         prs = _open_presentation(pptx_path)
-        for index in range(len(prs.slides)):
+        total = len(prs.slides)
+        for index in range(total):
             if stop_event is not None and stop_event.is_set():
                 return
             target = _cache_file(key, index, cache_dir)
             with _render_lock:
-                if target.exists():  # rendered meanwhile by another thread
-                    continue
-                image = _render_slide(prs, index, strip)
-                tmp_target = target.with_suffix(".tmp")
-                image.save(tmp_target, format="PNG")
-                tmp_target.replace(target)
+                if not target.exists():  # may have been rendered by another thread
+                    image = _render_slide(prs, index, strip)
+                    tmp_target = target.with_suffix(".tmp")
+                    image.save(tmp_target, format="PNG")
+                    tmp_target.replace(target)
+            if on_progress is not None:
+                on_progress(index + 1, total)
     except Exception as exc:
         logger.exception("Rendering %s failed", pptx_path)
         _failures[key] = f"{type(exc).__name__}: {exc}"

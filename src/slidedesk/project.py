@@ -39,6 +39,8 @@ EMBEDDING_KINDS = {
 }
 DEFAULT_ENABLED_EMBEDDINGS = frozenset({"clipstral"})
 _ENABLED_EMBEDDINGS_KEY = "enabled_embeddings"
+# Scan progress, stored in the DB so the GUI process can see the scan subprocess.
+_SCAN_STATUS_KEY = "scan_status"
 # Reciprocal-rank-fusion constant for merging rankings from different embedding spaces.
 _RRF_K = 60
 
@@ -91,6 +93,10 @@ class SlideProject:
         self._status = {
             "running": False,
             "current_file": None,
+            "files_total": None,
+            "files_done": 0,
+            "images_total": None,
+            "images_done": 0,
             "last_run_started": None,
             "last_run_finished": None,
             "error": None,
@@ -137,8 +143,36 @@ class SlideProject:
         if self._scanner:
             self._scanner.stop()
 
+    def _stored_scan_status(self) -> dict:
+        row = self.conn.execute(
+            "SELECT value FROM meta WHERE key = ?", (_SCAN_STATUS_KEY,)
+        ).fetchone()
+        try:
+            stored = json.loads(row["value"]) if row is not None else None
+        except (TypeError, ValueError):
+            stored = None
+        return stored if isinstance(stored, dict) else {}
+
     def scan_status(self) -> dict:
-        return dict(self._status)
+        """Current scan progress, as written by whichever process is scanning."""
+        with self._conn_lock:
+            stored = self._stored_scan_status()
+        return {**self._status, **stored}
+
+    def update_scan_status(self, **changes) -> None:
+        """Update the scan status and share it with other processes via the DB."""
+        with self._conn_lock, self.conn:
+            status = {**self._status, **self._stored_scan_status(), **changes}
+            self.conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+                (_SCAN_STATUS_KEY, json.dumps(status)),
+            )
+            self._status = status
+
+    def reset_scan_status(self) -> None:
+        """Clear a status left behind by a scan process that did not exit cleanly."""
+        self.update_scan_status(running=False, current_file=None, files_total=None,
+                                files_done=0, images_total=None, images_done=0)
 
     def close(self) -> None:
         print("Closing SlideDesk project...")
