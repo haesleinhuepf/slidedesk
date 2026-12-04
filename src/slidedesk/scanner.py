@@ -225,12 +225,7 @@ class BackgroundScanner:
                 # Re-read every pass: the settings may change in the GUI process.
                 enabled = self.project.enabled_embeddings()
                 count = 0
-                strips = [strip for strip, kind in ((False, "image"), (True, "strip_image"))
-                          if kind in enabled]
-                if strips:
-                    count = self.project.embed_images_pending(
-                        stop_event=self._stop_event, strips=strips)
-                if count == 0 and "clipstral" in enabled:
+                if "clipstral" in enabled:
                     count = self.project.embed_clipstral_pending(stop_event=self._stop_event)
             except Exception as exc:
                 log.warning("Background image embeddings failed: %s", exc)

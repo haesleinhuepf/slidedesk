@@ -122,3 +122,64 @@ def test_failures_raise_embedding_error(monkeypatch):
     monkeypatch.setattr(clipstral_embeddings, "_load", Mock(side_effect=OSError("offline")))
     with pytest.raises(embeddings.EmbeddingError):
         clipstral_embeddings.embed_text("x")
+
+
+def test_unrenderable_slides_do_not_starve_others(project, monkeypatch):
+    def render(sid, layout=True):
+        if sid < 2:
+            raise FileNotFoundError("render unavailable")
+        return Image.new("RGB", (32, 32))
+    monkeypatch.setattr(project, "slide_image", render)
+    assert project._embed_images_into(
+        "slide_clipstral_image_embeddings", project.CLIPSTRAL_MODEL,
+        clipstral_embeddings.embed_image, "image", 1, None) == 1
+    assert count(project, "slide_clipstral_image_embeddings") == 1
+
+
+@pytest.mark.parametrize("change", ["delete", "pptx"])
+def test_concurrent_refresh_discards_image_vector(project, monkeypatch, change):
+    def embed(image, model):
+        if change == "delete":
+            with project._conn_lock:
+                project.conn.execute("DELETE FROM slides")
+                project.conn.commit()
+        else:
+            with (project.folder / "deck.pptx").open("ab") as pptx:
+                pptx.write(b"changed")
+        return [1.0, 0.0]
+    monkeypatch.setattr(clipstral_embeddings, "embed_image", embed)
+    assert project._embed_images_into(
+        "slide_clipstral_image_embeddings", project.CLIPSTRAL_MODEL,
+        clipstral_embeddings.embed_image, "image", 20, None) == 0
+
+
+def test_bulk_source_keys_match_single_lookup(tmp_path):
+    project = SlideProject(tmp_path)
+    try:
+        for name in ("a.pptx", "b.pptx", "missing.pptx"):
+            if name != "missing.pptx":
+                (tmp_path / name).write_bytes(name.encode())
+            deck = project.conn.execute(
+                "INSERT INTO decks (pptx_path, pptx_mtime) VALUES (?, 0)", (name,)
+            ).lastrowid
+            for i in range(3):
+                project.conn.execute(
+                    "INSERT INTO slides (deck_id, index_in_deck, text) VALUES (?, ?, 'x')", (deck, i)
+                )
+        project.conn.commit()
+        slide_ids = [r[0] for r in project.conn.execute("SELECT id FROM slides")]
+        expected = {sid: project._image_source_key(sid) for sid in slide_ids}
+        expected = {sid: key for sid, key in expected.items() if key is not None}
+        assert len(expected) == 6
+        assert project._image_source_keys() == expected
+        # The key format is unchanged, so cached vectors of existing projects stay valid.
+        assert all(key.endswith(", False)") for key in expected.values())
+    finally:
+        project.close()
+
+
+def test_similar_slides_checks_source_keys_in_bulk(project, monkeypatch):
+    clipstral_embeddings.embed_image.side_effect = [[1, 0], [0, 1], [0.9, 0.1]]
+    project.embed_clipstral_pending()
+    monkeypatch.setattr(project, "_image_source_key", Mock(side_effect=AssertionError))
+    assert [s.id for s in project.similar_slides(1, top_k=4)] == [3, 2]

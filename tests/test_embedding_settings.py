@@ -43,10 +43,10 @@ def insert(project, table, vectors, model, source_key=False):
 
 def test_clipstral_is_the_default_and_settings_persist(project):
     assert project.enabled_embeddings() == {"clipstral"}
-    project.set_enabled_embeddings(["text", "image"])
+    project.set_enabled_embeddings(["text", "clipstral"])
     reopened = SlideProject(project.folder)
     try:
-        assert reopened.enabled_embeddings() == {"text", "image"}
+        assert reopened.enabled_embeddings() == {"text", "clipstral"}
     finally:
         reopened.close()
     project.set_enabled_embeddings([])
@@ -65,8 +65,7 @@ def test_status_reports_enabled_caches(project):
     assert status["enabled"] is False
     assert status["clipstral_image"]["enabled"] is True
     assert status["clipstral_text"]["enabled"] is True
-    assert status["vision"]["enabled"] is False
-    assert status["strip_vision"]["enabled"] is False
+    assert "vision" not in status and "strip_vision" not in status
 
 
 def test_semantic_search_uses_only_enabled_embeddings(project, monkeypatch):
@@ -88,8 +87,7 @@ def test_semantic_search_uses_only_enabled_embeddings(project, monkeypatch):
     assert [s.id for s in project.search_semantic("cells")] == [2]
     assert clipstral_embeddings.embed_text.call_count == 2
 
-    # Image-only embeddings cannot be matched against a text query.
-    project.set_enabled_embeddings(["image", "strip_image"])
+    project.set_enabled_embeddings([])
     with pytest.raises(embeddings.EmbeddingError):
         project.search_semantic("cells")
 
@@ -110,7 +108,7 @@ def test_similar_slides_use_only_enabled_embeddings(project):
 
 @pytest.mark.parametrize("enabled, expected", [
     (["clipstral"], {"embed_clipstral_pending"}),
-    (["image", "clipstral"], {"embed_images_pending", "embed_clipstral_pending"}),
+    (["text", "clipstral"], {"embed_clipstral_pending"}),
     (["text"], set()),
     ([], set()),
 ])
@@ -125,8 +123,7 @@ def test_background_worker_computes_only_enabled_embeddings(project, monkeypatch
             calls[name] = kwargs
             return 0
         return run
-    for name in ("embed_images_pending", "embed_clipstral_pending",
-                 "embed_pending"):
+    for name in ("embed_clipstral_pending", "embed_pending"):
         monkeypatch.setattr(project, name, worker(name))
     original = project.enabled_embeddings
 
@@ -137,8 +134,6 @@ def test_background_worker_computes_only_enabled_embeddings(project, monkeypatch
     monkeypatch.setattr(project, "enabled_embeddings", enabled_once)
     scanner._run_images()
     assert set(calls) == expected
-    if "embed_images_pending" in calls:
-        assert calls["embed_images_pending"]["strips"] == [False]
 
     calls.clear()
     scanner._stop_event.clear()
@@ -156,15 +151,18 @@ def test_settings_endpoints(project):
     assert all({"label", "description", "query", "available"} <= set(item)
                for item in data["embeddings"])
 
-    response = client.put("/api/embeddings/settings", json={"enabled": ["image", "text"]})
+    assert [item["key"] for item in data["embeddings"]] == ["clipstral", "text"]
+
+    response = client.put("/api/embeddings/settings", json={"enabled": ["clipstral", "text"]})
     assert response.status_code == 200
     assert {item["key"] for item in response.get_json()["embeddings"]
-            if item["enabled"]} == {"text", "image"}
-    assert project.enabled_embeddings() == {"text", "image"}
+            if item["enabled"]} == {"text", "clipstral"}
+    assert project.enabled_embeddings() == {"text", "clipstral"}
 
-    for body in ({"enabled": "text"}, {"enabled": [1]}, {"enabled": ["video"]}, None):
+    for body in ({"enabled": "text"}, {"enabled": [1]}, {"enabled": ["video"]},
+                 {"enabled": ["image"]}, {"enabled": ["strip_image"]}, None):
         assert client.put("/api/embeddings/settings", json=body).status_code == 400
-    assert project.enabled_embeddings() == {"text", "image"}
+    assert project.enabled_embeddings() == {"text", "clipstral"}
 
 
 def test_removed_mixed_embeddings_are_dropped(tmp_path):
@@ -180,5 +178,25 @@ def test_removed_mixed_embeddings_are_dropped(tmp_path):
             "SELECT name FROM sqlite_master WHERE name = 'slide_mixed_embeddings'"
         ).fetchone() is None
         assert project.enabled_embeddings() == {"text"}
+    finally:
+        project.close()
+
+
+def test_removed_clip_embeddings_are_dropped(tmp_path):
+    project = SlideProject(tmp_path)
+    for table in ("slide_image_embeddings", "slide_strip_image_embeddings"):
+        project.conn.execute(f"CREATE TABLE {table} (slide_id INTEGER)")
+    project.conn.execute("INSERT INTO meta(key, value) VALUES ('enabled_embeddings', ?)",
+                         ('["clipstral", "image", "strip_image"]',))
+    project.conn.commit()
+    project.close()
+    project = SlideProject(tmp_path)
+    try:
+        assert project.conn.execute(
+            "SELECT name FROM sqlite_master WHERE name IN "
+            "('slide_image_embeddings', 'slide_strip_image_embeddings')"
+        ).fetchall() == []
+        assert project.enabled_embeddings() == {"clipstral"}
+        assert [item["key"] for item in project.embedding_settings()] == ["clipstral", "text"]
     finally:
         project.close()

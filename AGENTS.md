@@ -17,7 +17,7 @@ Poppler.
 - `src/slidedesk/scanner.py`: folder scanning and indexing.
 - `src/slidedesk/convert.py`, `images.py`, and `pptx_tools.py`:
   slide rendering, image processing, and PowerPoint operations.
-- `src/slidedesk/embeddings.py`, `image_embeddings.py`, and `text_generation.py`:
+- `src/slidedesk/embeddings.py`, `clipstral_embeddings.py`, and `text_generation.py`:
   local model loading and inference.
 - `src/slidedesk/cli.py`: Click CLI and application startup/shutdown.
 - `src/slidedesk/server/app.py`: Flask application factory and HTTP routes.
