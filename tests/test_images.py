@@ -23,9 +23,12 @@ def deck(tmp_path):
 
 
 def fake_render(monkeypatch, calls):
-    def render_slides(prs, indexes):
+    def render_slides(prs, indexes, keep_layout=True, greyscale=False):
         calls.append([(i, prs.slides[i]._element.get("show")) for i in indexes])
-        return [Image.new("RGB", (4, 4), "red") for _ in indexes]
+        if not keep_layout:
+            calls.append("stripped")
+        mode, color = ("L", 76) if greyscale else ("RGB", "red")
+        return [Image.new(mode, (4, 4), color) for _ in indexes]
 
     monkeypatch.setitem(sys.modules, "render_pptx", SimpleNamespace(render_slides=render_slides))
 
@@ -50,9 +53,11 @@ def test_render_slide_image_renders_hidden_slides_and_caches_pngs(deck, monkeypa
 
 
 def test_render_slide_image_strip_is_grayscale(deck, monkeypatch):
-    fake_render(monkeypatch, [])
+    calls = []
+    fake_render(monkeypatch, calls)
     pixel = images.render_slide_image(deck, 0, deck.parent / "cache", strip=True).getpixel((0, 0))
     assert pixel[0] == pixel[1] == pixel[2]
+    assert calls[:2] == [[(0, None)], "stripped"]
     assert images.cached_path(deck, 0, deck.parent / "cache", strip=False) is None
 
 
@@ -78,7 +83,7 @@ def test_render_deck_skips_cached_slides_and_honours_stop(deck, monkeypatch):
 
 
 def test_render_failure_is_remembered_until_cleared(deck, monkeypatch):
-    def failing_render(prs, indexes):
+    def failing_render(prs, indexes, **kwargs):
         raise RuntimeError("boom")
 
     monkeypatch.setitem(sys.modules, "render_pptx", SimpleNamespace(render_slides=failing_render))

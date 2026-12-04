@@ -15,7 +15,7 @@ Poppler.
   search, rendering, background workers, and exports.
 - `src/slidedesk/db.py` and `models.py`: SQLite schema, migrations, and data models.
 - `src/slidedesk/scanner.py`: folder scanning and indexing.
-- `src/slidedesk/convert.py`, `images.py`, `layout_strip.py`, and `pptx_tools.py`:
+- `src/slidedesk/convert.py`, `images.py`, and `pptx_tools.py`:
   slide rendering, image processing, and PowerPoint operations.
 - `src/slidedesk/embeddings.py`, `image_embeddings.py`, and `text_generation.py`:
   local model loading and inference.

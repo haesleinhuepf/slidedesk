@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import hashlib
 import logging
-import tempfile
 import threading
 from collections import OrderedDict
 from pathlib import Path
@@ -53,13 +52,9 @@ def render_failure(pptx_path: Path, strip: bool = False) -> Optional[str]:
     return _failures.get(_source_key(pptx_path, strip))
 
 
-def _open_presentation(pptx_path: Path, strip: bool, tmp: str):
-    from . import layout_strip, pptx_tools
+def _open_presentation(pptx_path: Path):
+    from . import pptx_tools
 
-    if strip:
-        stripped = Path(tmp) / pptx_path.name
-        layout_strip.make_strip_layout_copy(pptx_path, stripped)
-        return Presentation(str(stripped))
     prs = Presentation(str(pptx_path))
     for slide in prs.slides:
         pptx_tools.set_slide_hidden(slide, False)
@@ -69,8 +64,8 @@ def _open_presentation(pptx_path: Path, strip: bool, tmp: str):
 def _render_slide(prs, index: int, strip: bool) -> Image.Image:
     from render_pptx import render_slides
 
-    image = render_slides(prs, [index])[0]
-    return image.convert("L").convert("RGB") if strip else image
+    image = render_slides(prs, [index], keep_layout=not strip, greyscale=strip)[0]
+    return image.convert("RGB") if strip else image
 
 
 def render_deck(pptx_path: Path, cache_dir: Path, strip: bool = False,
@@ -86,19 +81,18 @@ def render_deck(pptx_path: Path, cache_dir: Path, strip: bool = False,
         raise RenderError(f"Rendering {pptx_path.name} failed earlier: {_failures[key]}")
     cache_dir.mkdir(parents=True, exist_ok=True)
     try:
-        with tempfile.TemporaryDirectory() as tmp:
-            prs = _open_presentation(pptx_path, strip, tmp)
-            for index in range(len(prs.slides)):
-                if stop_event is not None and stop_event.is_set():
-                    return
-                target = _cache_file(key, index, cache_dir)
-                with _render_lock:
-                    if target.exists():  # rendered meanwhile by another thread
-                        continue
-                    image = _render_slide(prs, index, strip)
-                    tmp_target = target.with_suffix(".tmp")
-                    image.save(tmp_target, format="PNG")
-                    tmp_target.replace(target)
+        prs = _open_presentation(pptx_path)
+        for index in range(len(prs.slides)):
+            if stop_event is not None and stop_event.is_set():
+                return
+            target = _cache_file(key, index, cache_dir)
+            with _render_lock:
+                if target.exists():  # rendered meanwhile by another thread
+                    continue
+                image = _render_slide(prs, index, strip)
+                tmp_target = target.with_suffix(".tmp")
+                image.save(tmp_target, format="PNG")
+                tmp_target.replace(target)
     except Exception as exc:
         logger.exception("Rendering %s failed", pptx_path)
         _failures[key] = f"{type(exc).__name__}: {exc}"
