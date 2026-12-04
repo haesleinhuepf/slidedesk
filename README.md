@@ -76,17 +76,26 @@ such as "image filtering" and it may find slides about "image processsing", too.
 
 * Slide images are embedded locally with [openai/clip-vit-base-patch32](https://huggingface.co/openai/clip-vit-base-patch32). 
 
-* For "mixed" embeddings, the vision language model [google/gemma-3-4b-it](https://huggingface.co/google/gemma-3-4b-it) writes a short abstract of each slide (rendered without its layout), which is then embedded with the text-embedding model above. Similar-slide suggestions use these embeddings first, followed by image and text embeddings. This model is gated on Hugging Face: accept its license and log in (e.g. `hf auth login`) before first use. It is large and runs slowly without a GPU; slides are described after all image embeddings are computed.
-
-* Slide texts and slide images are additionally embedded with [mistralai/Mistral-Multimodal-Embed-1B](https://huggingface.co/mistralai/Mistral-Multimodal-Embed-1B) ("Clipstral"). One model maps text and images into the same space; the text and image vectors are stored separately. Its model code is downloaded from Hugging Face (`trust_remote_code`), pinned to a reviewed revision (`REVISION` in `clipstral_embeddings.py`). Clipstral embeddings are computed after the CLIP image embeddings and before the mixed embeddings.
+* Slide texts and slide images are additionally embedded with [mistralai/Mistral-Multimodal-Embed-1B](https://huggingface.co/mistralai/Mistral-Multimodal-Embed-1B) ("Clipstral"). One model maps text and images into the same space; the text and image vectors are stored separately. Its model code is downloaded from Hugging Face (`trust_remote_code`), pinned to a reviewed revision (`REVISION` in `clipstral_embeddings.py`). Clipstral embeddings are computed after the CLIP image embeddings.
 
 * Advanced Search generates editable slide outlines locally with the text-generation small language model [Qwen/Qwen3.5-0.8B](https://huggingface.co/Qwen/Qwen3.5-0.8B). The model is downloaded on first use.
 
 The background worker stores vectors in `slidedesk.db`. 
 
-“Show similar slides” presents one list: visual matches first, followed by
-additional text matches, excluding duplicates. Either cache
-can supply results while the other is still being built or unavailable.
+Which embeddings are computed and used is configured per project with the gear
+button right of the **Search** button. By default only Clipstral is enabled; the
+other embeddings are off. Disabling an embedding keeps its cached vectors, so
+re-enabling it does not recompute them. With `--no-scan`, newly enabled
+embeddings are not computed.
+
+Semantic search uses every enabled embedding that can match a text query
+(Clipstral images and texts, slide texts, and AI slide descriptions; the CLIP
+image embeddings are used for similar slides only) and merges their rankings.
+
+“Show similar slides” presents one list from the enabled embeddings: AI slide
+descriptions first, then visual matches, followed by additional text matches,
+excluding duplicates. Any cache can supply results while the others are still
+being built or unavailable.
 
 ## Similar and related projects
 

@@ -27,6 +27,12 @@
       <option value="semantic">Semantic search (AI)</option>
     </select>
     <button id="search-btn" type="button">Search</button>
+    <button id="embedding-settings-btn" type="button" title="Embedding settings" aria-label="Embedding settings">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <circle cx="12" cy="12" r="3" />
+        <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+      </svg>
+    </button>
     <button id="advanced-search-btn" type="button" style="display: none;">Advanced Search</button>
     <label class="toggle">
       <input id="toggle-hidden" type="checkbox" />
@@ -94,6 +100,23 @@
       <label for="advanced-slides-per-topic">Slides per bullet point</label>
       <input id="advanced-slides-per-topic" type="number" min="1" max="50" step="1" value="2" />
       <button id="advanced-generate-btn" type="button">Generate</button>
+    </div>
+  </dialog>
+
+  <dialog id="embedding-settings-dialog" aria-labelledby="embedding-settings-title">
+    <form method="dialog" class="advanced-search-header">
+      <h2 id="embedding-settings-title">Embeddings</h2>
+      <button id="embedding-settings-close" type="submit" aria-label="Close">×</button>
+    </form>
+    <p class="embedding-settings-help">Choose which embeddings are computed while indexing and used for semantic search and similar slides.</p>
+    <fieldset id="embedding-settings-list">
+      <legend class="visually-hidden">Enabled embeddings</legend>
+    </fieldset>
+    <p id="embedding-settings-note" class="embedding-settings-help" hidden></p>
+    <div class="advanced-search-footer">
+      <span id="embedding-settings-status" role="status" aria-live="polite"></span>
+      <button id="embedding-settings-cancel" type="button">Cancel</button>
+      <button id="embedding-settings-save" type="button">Save</button>
     </div>
   </dialog>
 

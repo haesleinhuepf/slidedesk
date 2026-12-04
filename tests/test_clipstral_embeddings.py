@@ -52,8 +52,8 @@ def test_text_and_image_vectors_are_stored_separately(project):
     assert project.layouts == [True] * 3
     clipstral_embeddings.embed_text.assert_any_call("text 1", clipstral_embeddings.MODEL)
     status = project.embedding_status()
-    assert status["clipstral_image"] == {"available": True, "total": 3, "embedded": 3}
-    assert status["clipstral_text"] == {"available": True, "total": 2, "embedded": 2}
+    assert status["clipstral_image"] == {"available": True, "enabled": True, "total": 3, "embedded": 3}
+    assert status["clipstral_text"] == {"available": True, "enabled": True, "total": 2, "embedded": 2}
     # Image vectors follow the rendered source; text vectors follow the slide text.
     (project.folder / "deck.pptx").write_bytes(b"changed deck")
     assert project.embedding_status()["clipstral_image"]["embedded"] == 0

@@ -3,6 +3,7 @@ slide-image rendering and search/export over one project folder.
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 import tempfile
@@ -18,7 +19,7 @@ from pptx import Presentation
 from pptx.slide import Slide as PptxSlide
 
 from . import (clipstral_embeddings, convert, db, embeddings, image_embeddings, images,
-               mixed_embeddings, pptx_tools)
+               pptx_tools)
 from .models import Deck, Slide
 from .scanner import BackgroundScanner, scan_once
 
@@ -26,6 +27,36 @@ log = logging.getLogger(__name__)
 
 DB_FILENAME = "slidedesk.db"
 CACHE_DIRNAME = ".slidedesk/_cache"
+
+# Embedding kinds the user can enable for indexing and search, in display order.
+# `query`: whether a text query can be matched against the cache (semantic search);
+# all kinds are used for "similar slides".
+EMBEDDING_KINDS = {
+    "clipstral": {
+        "label": "Clipstral (slide images and text)",
+        "description": "Mistral multimodal embeddings of slide images and slide text.",
+        "query": True,
+    },
+    "text": {
+        "label": "Slide text (E5)",
+        "description": "Multilingual text embeddings of the slide text.",
+        "query": True,
+    },
+    "image": {
+        "label": "Slide images (CLIP)",
+        "description": "Image embeddings of the rendered slides; similar slides only.",
+        "query": False,
+    },
+    "strip_image": {
+        "label": "Slide images without layout (CLIP)",
+        "description": "Image embeddings without the master layout; similar slides only.",
+        "query": False,
+    },
+}
+DEFAULT_ENABLED_EMBEDDINGS = frozenset({"clipstral"})
+_ENABLED_EMBEDDINGS_KEY = "enabled_embeddings"
+# Reciprocal-rank-fusion constant for merging rankings from different embedding spaces.
+_RRF_K = 60
 
 
 class _EmbeddingTextParser(HTMLParser):
@@ -61,7 +92,6 @@ class SlideProject:
 
     EMBEDDING_MODEL = embeddings.DEFAULT_MODEL
     IMAGE_EMBEDDING_MODEL = image_embeddings.MODEL
-    MIXED_VLM_MODEL = mixed_embeddings.VLM_MODEL
     CLIPSTRAL_MODEL = clipstral_embeddings.MODEL
 
     def __init__(self, folder: str | Path):
@@ -89,7 +119,6 @@ class SlideProject:
         self._export_lock = threading.Lock()
         self._export_number = 0
         self._image_embedding_lock = threading.Lock()
-        self._mixed_embedding_lock = threading.Lock()
         self._clipstral_embedding_lock = threading.Lock()
         self._renderer = images.BackgroundRenderer(self.cache_dir)
 
@@ -110,7 +139,7 @@ class SlideProject:
                 images.delete_cached(pptx_path, len(slide_ids), self.cache_dir)
             with self._conn_lock, self.conn:
                 for table in ("slide_embeddings", "slide_image_embeddings",
-                              "slide_strip_image_embeddings", "slide_mixed_embeddings",
+                              "slide_strip_image_embeddings",
                               "slide_clipstral_text_embeddings",
                               "slide_clipstral_image_embeddings"):
                     self.conn.executemany(
@@ -260,6 +289,53 @@ class SlideProject:
     def _embed(self, text: str) -> List[float]:
         return embeddings.embed_local(text, embedding_model=self.EMBEDDING_MODEL)
 
+    def enabled_embeddings(self) -> set:
+        """Embedding kinds (keys of `EMBEDDING_KINDS`) used for indexing and search.
+
+        Stored in the project DB so the separate scan process sees changes.
+        """
+        with self._conn_lock:
+            row = self.conn.execute(
+                "SELECT value FROM meta WHERE key = ?", (_ENABLED_EMBEDDINGS_KEY,)
+            ).fetchone()
+        if row is None:
+            return set(DEFAULT_ENABLED_EMBEDDINGS)
+        try:
+            kinds = json.loads(row["value"])
+        except (TypeError, ValueError):
+            return set(DEFAULT_ENABLED_EMBEDDINGS)
+        if not isinstance(kinds, list):
+            return set(DEFAULT_ENABLED_EMBEDDINGS)
+        return {kind for kind in kinds if kind in EMBEDDING_KINDS}
+
+    def set_enabled_embeddings(self, kinds) -> None:
+        """Persist the enabled embedding kinds. Cached vectors of disabled kinds are kept."""
+        kinds = list(kinds)
+        unknown = [kind for kind in kinds if kind not in EMBEDDING_KINDS]
+        if unknown:
+            raise ValueError(f"Unknown embedding kind(s): {', '.join(map(str, unknown))}")
+        value = json.dumps([kind for kind in EMBEDDING_KINDS if kind in kinds])
+        with self._conn_lock, self.conn:
+            self.conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+                (_ENABLED_EMBEDDINGS_KEY, value),
+            )
+
+    def embedding_settings(self) -> List[dict]:
+        """All embedding kinds with their description and whether they are enabled."""
+        enabled = self.enabled_embeddings()
+        available = {
+            "clipstral": clipstral_embeddings.is_available(),
+            "text": self._embeddings_available(),
+            "image": image_embeddings.is_available(),
+            "strip_image": image_embeddings.is_available(),
+        }
+        return [
+            {"key": key, "label": info["label"], "description": info["description"],
+             "query": info["query"], "enabled": key in enabled, "available": available[key]}
+            for key, info in EMBEDDING_KINDS.items()
+        ]
+
     def embedding_status(self) -> dict:
         """Report text and vision cache coverage without running inference."""
         with self._conn_lock:
@@ -275,11 +351,6 @@ class SlideProject:
                 "LEFT JOIN slide_image_embeddings e ON e.slide_id = s.id AND e.model = ?",
                 (self.IMAGE_EMBEDDING_MODEL,),
             ).fetchall()
-            mixed_rows = self.conn.execute(
-                "SELECT s.id, e.source_key FROM slides s "
-                "LEFT JOIN slide_mixed_embeddings e ON e.slide_id = s.id AND e.model = ?",
-                (self._mixed_model_key(),),
-            ).fetchall()
             clipstral_text_done = self.conn.execute(
                 "SELECT COUNT(*) AS c FROM slide_clipstral_text_embeddings WHERE model = ?",
                 (self.CLIPSTRAL_MODEL,),
@@ -290,31 +361,37 @@ class SlideProject:
                 "ON e.slide_id = s.id AND e.model = ?",
                 (self.CLIPSTRAL_MODEL,),
             ).fetchall()
+            strip_image_rows = self.conn.execute(
+                "SELECT s.id, e.source_key FROM slides s "
+                "LEFT JOIN slide_strip_image_embeddings e ON e.slide_id = s.id AND e.model = ?",
+                (self.IMAGE_EMBEDDING_MODEL,),
+            ).fetchall()
         keys = self._image_source_keys()
-        clipstral_image_done = sum(
-            row["source_key"] is not None and row["source_key"] == keys.get(row["id"])
-            for row in clipstral_image_rows
-        )
-        image_done = sum(
-            row["source_key"] is not None and row["source_key"] == keys.get(row["id"])
-            for row in image_rows
-        )
         strip_keys = self._image_source_keys(strip=True)
-        mixed_done = sum(
-            row["source_key"] is not None and row["source_key"] == strip_keys.get(row["id"])
-            for row in mixed_rows
-        )
+
+        def current(rows, source_keys):
+            return sum(
+                row["source_key"] is not None and row["source_key"] == source_keys.get(row["id"])
+                for row in rows
+            )
+
+        enabled = self.enabled_embeddings()
         return {
-            "available": self._embeddings_available(), "total": total, "embedded": done,
-            "vision": {"available": image_embeddings.is_available(),
-                       "total": len(image_rows), "embedded": image_done},
-            "mixed": {"available": mixed_embeddings.is_available(),
-                      "total": len(mixed_rows), "embedded": mixed_done},
+            "available": self._embeddings_available(), "enabled": "text" in enabled,
+            "total": total, "embedded": done,
+            "vision": {"available": image_embeddings.is_available(), "enabled": "image" in enabled,
+                       "total": len(image_rows), "embedded": current(image_rows, keys)},
+            "strip_vision": {"available": image_embeddings.is_available(),
+                             "enabled": "strip_image" in enabled,
+                             "total": len(strip_image_rows),
+                             "embedded": current(strip_image_rows, strip_keys)},
             "clipstral_text": {"available": clipstral_embeddings.is_available(),
+                               "enabled": "clipstral" in enabled,
                                "total": total, "embedded": clipstral_text_done},
             "clipstral_image": {"available": clipstral_embeddings.is_available(),
+                                "enabled": "clipstral" in enabled,
                                 "total": len(clipstral_image_rows),
-                                "embedded": clipstral_image_done},
+                                "embedded": current(clipstral_image_rows, keys)},
         }
 
     def embed_pending(self, limit: int = 20, stop_event: Optional[threading.Event] = None) -> int:
@@ -407,16 +484,18 @@ class SlideProject:
                                         row["index_in_deck"], strip))
         return keys
 
-    def embed_images_pending(self, limit: int = 20, stop_event=None) -> int:
+    def embed_images_pending(self, limit: int = 20, stop_event=None,
+                             strips=(False, True)) -> int:
         """Cache all renderable slides, including hidden slides and empty text.
 
         Rendering and inference run outside the DB lock. Recheck the source before
-        writing so a concurrent refresh cannot store an obsolete vector. Both the
-        normal and the strip-layout renderings are embedded (separate tables).
+        writing so a concurrent refresh cannot store an obsolete vector. The normal
+        and the strip-layout renderings (selected by `strips`) are embedded into
+        separate tables.
         """
         count = 0
         with self._image_embedding_lock:
-            for strip in (False, True):
+            for strip in strips:
                 count += self._embed_images_pending(strip, limit - count, stop_event)
         return count
 
@@ -497,68 +576,8 @@ class SlideProject:
                 count += 1
         return count
 
-    def _mixed_model_key(self) -> str:
-        """Mixed vectors depend on both the VLM and the text-embedding model."""
-        return f"{self.MIXED_VLM_MODEL}|{self.EMBEDDING_MODEL}"
-
-    def embed_mixed_pending(self, limit: int = 20, stop_event=None) -> int:
-        """Describe strip-layout slide images with a VLM and cache text embeddings
-        of the descriptions in `slide_mixed_embeddings`.
-
-        Like image embeddings, inference runs outside the DB lock and the source is
-        rechecked before writing. "No content" slides are cached with an empty vector.
-        """
-        model = self._mixed_model_key()
-        count = 0
-        with self._mixed_embedding_lock:
-            with self._conn_lock:
-                rows = self.conn.execute(
-                    "SELECT s.id, e.model, e.source_key FROM slides s "
-                    "LEFT JOIN slide_mixed_embeddings e ON e.slide_id = s.id ORDER BY s.id"
-                ).fetchall()
-            keys = self._image_source_keys(strip=True)
-            for row in rows:
-                if count >= limit or (stop_event is not None and stop_event.is_set()):
-                    break
-                key = keys.get(row["id"])
-                if key is None or (row["model"] == model and row["source_key"] == key):
-                    continue
-                slide = self.slide(row["id"])
-                deck = self.deck(slide.deck_id) if slide else None
-                if slide and deck:
-                    print(f"Computing mixed embedding: {Path(deck.pptx_path).name}, "
-                          f"slide {slide.index_in_deck + 1}")
-                try:
-                    with self.slide_image(row["id"], layout=False) as image:
-                        description, vector = mixed_embeddings.embed_mixed(
-                            image, self.MIXED_VLM_MODEL, self.EMBEDDING_MODEL)
-                except embeddings.EmbeddingError:
-                    # Model/dependency failures affect every slide; retry next pass.
-                    raise
-                except Exception as exc:
-                    log.warning("Image rendering failed for slide %s: %s", row["id"], exc)
-                    continue
-                with self._conn_lock:
-                    if stop_event is not None and stop_event.is_set():
-                        break
-                    if self._image_source_key(row["id"], strip=True) != key:
-                        continue
-                    self.conn.execute(
-                        "INSERT INTO slide_mixed_embeddings "
-                        "(slide_id, model, source_key, description, vector, updated_at) "
-                        "VALUES (?, ?, ?, ?, ?, ?) "
-                        "ON CONFLICT(slide_id) DO UPDATE SET model=excluded.model, "
-                        "source_key=excluded.source_key, description=excluded.description, "
-                        "vector=excluded.vector, updated_at=excluded.updated_at",
-                        (row["id"], model, key, description,
-                         embeddings.pack_vector(vector), time.time()),
-                    )
-                    self.conn.commit()
-                count += 1
-        return count
-
     def _similar_cached(self, slide_id: int, image: bool = False, strip: bool = False,
-                        mixed: bool = False, clipstral: Optional[str] = None,
+                        clipstral: Optional[str] = None,
                         limit: Optional[int] = None) -> List[int]:
         """Slide ids ranked by cosine similarity within one embedding cache.
 
@@ -572,9 +591,6 @@ class SlideProject:
                                           self.CLIPSTRAL_MODEL, False, False)
         elif clipstral is not None:
             raise ValueError(f"Unknown Clipstral modality: {clipstral!r}")
-        elif mixed:
-            # Keyed on the strip-layout rendering that the VLM described.
-            table, model, image, strip = "slide_mixed_embeddings", self._mixed_model_key(), True, True
         else:
             image = image or strip
             if strip:
@@ -601,37 +617,86 @@ class SlideProject:
         order = embeddings.rank_by_cosine(target, [r["vector"] for r in rows], limit)
         return [rows[i]["slide_id"] for i in order]
 
-    def similar_slides(self, slide_id: int, top_k: int = 16) -> List[Slide]:
-        """Mixed (VLM description) matches first, then strip-layout image matches,
-        then image matches, then text matches.
+    def similar_slides(self, slide_id: int, top_k: int = 16,
+                       kinds: Optional[set] = None) -> List[Slide]:
+        """Clipstral image, strip-layout image and image matches, then text matches.
 
-        After the mixed matches, reserve half the slots for visual matches
-        (strip-layout before regular). Fill unused slots from any cache without
-        comparing scores from different embedding spaces.
+        Reserve half the slots for visual matches
+        (Clipstral, then strip-layout, then regular). Fill unused slots from any
+        cache without comparing scores from different embedding spaces. Only the
+        `kinds` of embeddings are used (default: the enabled ones).
         """
         if top_k <= 0:
             return []
-        # The merge below never uses more than top_k entries of any list.
-        mixed = self._similar_cached(slide_id, mixed=True, limit=top_k)
-        stripped = self._similar_cached(slide_id, strip=True, limit=top_k)
-        visual = self._similar_cached(slide_id, image=True, limit=top_k)
-        textual = self._similar_cached(slide_id, limit=top_k)
-        primary = list(dict.fromkeys(stripped + visual))
+        kinds = self.enabled_embeddings() if kinds is None else set(kinds)
+
+        def cached(kind, **options):
+            # The merge below never uses more than top_k entries of any list.
+            if kind not in kinds:
+                return []
+            return self._similar_cached(slide_id, limit=top_k, **options)
+
+        clip_visual = cached("clipstral", clipstral="image")
+        clip_textual = cached("clipstral", clipstral="text")
+        stripped = cached("strip_image", strip=True)
+        visual = cached("image", image=True)
+        textual = cached("text")
+        primary = list(dict.fromkeys(clip_visual + stripped + visual))
         ids = list(dict.fromkeys(
-            mixed + primary[:(top_k + 1) // 2] + stripped + textual + visual))[:top_k]
+            primary[:(top_k + 1) // 2] + clip_visual + stripped
+            + clip_textual + textual + visual))[:top_k]
         slides = [self.slide(sid) for sid in ids]
         return [s for s in slides if s is not None]
 
-    def search_semantic(self, query: str, top_k: int = 20) -> List[Slide]:
-        """Embedding-based semantic search over cached slide vectors, best matches first."""
-        query_vector = self._embed(query)
+    def _rank_query(self, query_vector: List[float], table: str, model: str,
+                    strip: Optional[bool], limit: int) -> List[int]:
+        """Slide ids in `table` ranked by cosine similarity to `query_vector`.
+
+        For image-derived caches (`strip` is not None) only vectors whose source
+        rendering is current are used.
+        """
+        keys = self._image_source_keys(strip) if strip is not None else None
         with self._conn_lock:
             rows = self.conn.execute(
-                "SELECT slide_id, vector FROM slide_embeddings WHERE model = ?",
-                (self.EMBEDDING_MODEL,),
+                f"SELECT * FROM {table} WHERE model = ? ORDER BY slide_id", (model,)
             ).fetchall()
-        order = embeddings.rank_by_cosine(query_vector, [row["vector"] for row in rows], top_k)
-        slides = [self.slide(rows[i]["slide_id"]) for i in order]
+        if keys is not None:
+            rows = [r for r in rows if r["source_key"] == keys.get(r["slide_id"])]
+        order = embeddings.rank_by_cosine(query_vector, [r["vector"] for r in rows], limit)
+        return [rows[i]["slide_id"] for i in order]
+
+    def search_semantic(self, query: str, top_k: int = 20,
+                        kinds: Optional[set] = None) -> List[Slide]:
+        """Embedding-based semantic search over cached slide vectors, best matches first.
+
+        Searches every cache of the `kinds` (default: the enabled ones) that can
+        be matched against a text query. Rankings from different caches are
+        merged by reciprocal rank fusion, as their scores are not comparable.
+        """
+        kinds = self.enabled_embeddings() if kinds is None else set(kinds)
+        rankings = []
+        if "text" in kinds:
+            rankings.append(self._rank_query(
+                self._embed(query), "slide_embeddings", self.EMBEDDING_MODEL, None, top_k))
+        if "clipstral" in kinds:
+            query_vector = clipstral_embeddings.embed_text(query, self.CLIPSTRAL_MODEL)
+            rankings.append(self._rank_query(
+                query_vector, "slide_clipstral_image_embeddings", self.CLIPSTRAL_MODEL,
+                False, top_k))
+            rankings.append(self._rank_query(
+                query_vector, "slide_clipstral_text_embeddings", self.CLIPSTRAL_MODEL,
+                None, top_k))
+        if not rankings:
+            raise embeddings.EmbeddingError(
+                "No embedding that supports semantic search is enabled. "
+                "Enable one in the embedding settings.")
+        scores = {}
+        for ranking in rankings:
+            for rank, slide_id in enumerate(ranking):
+                scores[slide_id] = scores.get(slide_id, 0.0) + 1.0 / (_RRF_K + rank + 1)
+        # Stable sort: ties keep the order of the first ranking they appeared in.
+        ids = sorted(scores, key=lambda sid: -scores[sid])[:top_k]
+        slides = [self.slide(sid) for sid in ids]
         return [s for s in slides if s is not None]
 
     # -- rendering --------------------------------------------------------

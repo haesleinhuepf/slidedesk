@@ -441,7 +441,8 @@
       const status = await res.json();
       const el = document.getElementById("embedding-status");
       el.title = "";
-      const caches = [status, status.vision, status.mixed, status.clipstral_text, status.clipstral_image].filter((cache) => cache && cache.available);
+      const caches = [status, status.vision, status.strip_vision, status.clipstral_text, status.clipstral_image]
+        .filter((cache) => cache && cache.available && cache.enabled);
       const total = caches.reduce((sum, cache) => sum + cache.total, 0);
       const embedded = caches.reduce((sum, cache) => sum + cache.embedded, 0);
       if (!total) {
@@ -1497,6 +1498,80 @@
     }
   }
 
+  // -- embedding settings ----------------------------------------------------
+  function renderEmbeddingSettings(settings) {
+    const list = document.getElementById("embedding-settings-list");
+    list.querySelectorAll(".embedding-option").forEach((el) => el.remove());
+    settings.embeddings.forEach((item) => {
+      const option = document.createElement("label");
+      option.className = "embedding-option" + (item.available ? "" : " unavailable");
+      const checkbox = document.createElement("input");
+      checkbox.type = "checkbox";
+      checkbox.value = item.key;
+      checkbox.checked = item.enabled;
+      const label = document.createElement("span");
+      label.className = "embedding-option-label";
+      label.textContent = item.label;
+      const description = document.createElement("span");
+      description.className = "embedding-option-description";
+      description.textContent = item.available
+        ? item.description
+        : `${item.description} (requires torch and transformers)`;
+      option.append(checkbox, label, description);
+      list.append(option);
+    });
+    const note = document.getElementById("embedding-settings-note");
+    note.hidden = settings.indexing;
+    note.textContent = settings.indexing ? "" : "Background indexing is disabled (--no-scan): "
+      + "newly enabled embeddings are not computed, only existing ones are used.";
+  }
+
+  async function openEmbeddingSettings() {
+    const dialog = document.getElementById("embedding-settings-dialog");
+    const status = document.getElementById("embedding-settings-status");
+    status.textContent = "Loading…";
+    document.getElementById("embedding-settings-save").disabled = true;
+    dialog.showModal();
+    try {
+      const res = await fetch("/api/embeddings/settings");
+      const settings = await res.json();
+      if (!res.ok) throw new Error(settings.error || "request failed");
+      renderEmbeddingSettings(settings);
+      status.textContent = "";
+      document.getElementById("embedding-settings-save").disabled = false;
+    } catch (error) {
+      status.textContent = "Could not load settings: " + error.message;
+    }
+  }
+
+  async function saveEmbeddingSettings() {
+    const dialog = document.getElementById("embedding-settings-dialog");
+    const status = document.getElementById("embedding-settings-status");
+    const enabled = Array.from(
+      document.querySelectorAll("#embedding-settings-list input[type=checkbox]:checked"),
+      (checkbox) => checkbox.value,
+    );
+    const saveButton = document.getElementById("embedding-settings-save");
+    saveButton.disabled = true;
+    status.textContent = "Saving…";
+    try {
+      const res = await fetch("/api/embeddings/settings", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled }),
+      });
+      const settings = await res.json();
+      if (!res.ok) throw new Error(settings.error || "request failed");
+      status.textContent = "";
+      dialog.close();
+      pollEmbeddingStatus();
+    } catch (error) {
+      status.textContent = "Could not save settings: " + error.message;
+    } finally {
+      saveButton.disabled = false;
+    }
+  }
+
   // -- export --------------------------------------------------------------
   async function exportSelection() {
     const res = await fetch("/api/export", {
@@ -1559,6 +1634,12 @@
 
   document.getElementById("search-btn").addEventListener("click", () => {
     runSearch(document.getElementById("search-box").value);
+  });
+
+  document.getElementById("embedding-settings-btn").addEventListener("click", openEmbeddingSettings);
+  document.getElementById("embedding-settings-save").addEventListener("click", saveEmbeddingSettings);
+  document.getElementById("embedding-settings-cancel").addEventListener("click", () => {
+    document.getElementById("embedding-settings-dialog").close();
   });
 
   document.getElementById("advanced-search-btn").addEventListener("click", () => {

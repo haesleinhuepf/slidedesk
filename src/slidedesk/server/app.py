@@ -370,6 +370,26 @@ def create_app(project: SlideProject, *, scan_enabled: bool = True, on_shutdown=
     def api_embeddings_status():
         return jsonify(project.embedding_status())
 
+    def embedding_settings_json():
+        # Without background scanning (--no-scan), newly enabled embeddings are not computed.
+        return {"embeddings": project.embedding_settings(), "indexing": scan_enabled}
+
+    @app.get("/api/embeddings/settings")
+    def api_embedding_settings():
+        return jsonify(embedding_settings_json())
+
+    @app.put("/api/embeddings/settings")
+    def api_embedding_settings_update():
+        body = request.get_json(silent=True)
+        enabled = body.get("enabled") if isinstance(body, dict) else None
+        if not isinstance(enabled, list) or not all(isinstance(k, str) for k in enabled):
+            return jsonify({"error": "enabled must be a list of embedding names"}), 400
+        try:
+            project.set_enabled_embeddings(enabled)
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        return jsonify(embedding_settings_json())
+
     @app.get("/api/slides/<int(signed=True):slide_id>/image")
     def api_slide_image(slide_id):
         layout = request.args.get("layout", "true").lower() != "false"

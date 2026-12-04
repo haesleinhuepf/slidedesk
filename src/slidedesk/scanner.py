@@ -222,12 +222,16 @@ class BackgroundScanner:
     def _run_images(self) -> None:
         while not self._stop_event.is_set():
             try:
-                count = self.project.embed_images_pending(stop_event=self._stop_event)
-                if count == 0:
+                # Re-read every pass: the settings may change in the GUI process.
+                enabled = self.project.enabled_embeddings()
+                count = 0
+                strips = [strip for strip, kind in ((False, "image"), (True, "strip_image"))
+                          if kind in enabled]
+                if strips:
+                    count = self.project.embed_images_pending(
+                        stop_event=self._stop_event, strips=strips)
+                if count == 0 and "clipstral" in enabled:
                     count = self.project.embed_clipstral_pending(stop_event=self._stop_event)
-                if count == 0:
-                    # The VLM is slow; describe slides once image embeddings are done.
-                    count = self.project.embed_mixed_pending(stop_event=self._stop_event)
             except Exception as exc:
                 log.warning("Background image embeddings failed: %s", exc)
                 self._stop_event.wait(max(60.0, self.interval))
@@ -243,7 +247,8 @@ class BackgroundScanner:
             status["error"] = None
             try:
                 self.project.scan(stop_event=self._stop_event)
-                self.project.embed_pending(stop_event=self._stop_event)
+                if "text" in self.project.enabled_embeddings():
+                    self.project.embed_pending(stop_event=self._stop_event)
             except Exception as exc:  # keep the loop alive across transient errors
                 log.exception("Scan failed")
                 status["error"] = str(exc)
