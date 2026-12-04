@@ -4,7 +4,7 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 8
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -36,29 +36,6 @@ CREATE TABLE IF NOT EXISTS slides (
 );
 
 CREATE INDEX IF NOT EXISTS idx_slides_deck ON slides(deck_id);
-
-CREATE TABLE IF NOT EXISTS slide_embeddings (
-    slide_id INTEGER PRIMARY KEY REFERENCES slides(id) ON DELETE CASCADE,
-    model TEXT NOT NULL,
-    vector BLOB NOT NULL,
-    updated_at REAL NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS slide_image_embeddings (
-    slide_id INTEGER PRIMARY KEY REFERENCES slides(id) ON DELETE CASCADE,
-    model TEXT NOT NULL,
-    source_key TEXT NOT NULL,
-    vector BLOB NOT NULL,
-    updated_at REAL NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS slide_strip_image_embeddings (
-    slide_id INTEGER PRIMARY KEY REFERENCES slides(id) ON DELETE CASCADE,
-    model TEXT NOT NULL,
-    source_key TEXT NOT NULL,
-    vector BLOB NOT NULL,
-    updated_at REAL NOT NULL
-);
 
 CREATE TABLE IF NOT EXISTS slide_clipstral_text_embeddings (
     slide_id INTEGER PRIMARY KEY REFERENCES slides(id) ON DELETE CASCADE,
@@ -121,6 +98,11 @@ def connect(db_path: Path) -> sqlite3.Connection:
         conn.execute("ALTER TABLE slides ADD COLUMN source_slide_id INTEGER")
     # Mixed (VLM description) embeddings were removed; drop their cache.
     conn.execute("DROP TABLE IF EXISTS slide_mixed_embeddings")
+    # CLIP image embeddings were removed; drop their caches.
+    conn.execute("DROP TABLE IF EXISTS slide_image_embeddings")
+    conn.execute("DROP TABLE IF EXISTS slide_strip_image_embeddings")
+    # E5 slide-text embeddings were removed; drop their cache.
+    conn.execute("DROP TABLE IF EXISTS slide_embeddings")
     conn.execute(
         "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?)",
         (str(SCHEMA_VERSION),),

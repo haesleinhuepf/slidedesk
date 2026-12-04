@@ -18,8 +18,7 @@ from PIL import Image
 from pptx import Presentation
 from pptx.slide import Slide as PptxSlide
 
-from . import (clipstral_embeddings, convert, db, embeddings, image_embeddings, images,
-               pptx_tools)
+from . import clipstral_embeddings, convert, db, embeddings, images, pptx_tools
 from .models import Deck, Slide
 from .scanner import BackgroundScanner, scan_once
 
@@ -37,24 +36,11 @@ EMBEDDING_KINDS = {
         "description": "Mistral multimodal embeddings of slide images and slide text.",
         "query": True,
     },
-    "text": {
-        "label": "Slide text (E5)",
-        "description": "Multilingual text embeddings of the slide text.",
-        "query": True,
-    },
-    "image": {
-        "label": "Slide images (CLIP)",
-        "description": "Image embeddings of the rendered slides; similar slides only.",
-        "query": False,
-    },
-    "strip_image": {
-        "label": "Slide images without layout (CLIP)",
-        "description": "Image embeddings without the master layout; similar slides only.",
-        "query": False,
-    },
 }
 DEFAULT_ENABLED_EMBEDDINGS = frozenset({"clipstral"})
 _ENABLED_EMBEDDINGS_KEY = "enabled_embeddings"
+# Scan progress, stored in the DB so the GUI process can see the scan subprocess.
+_SCAN_STATUS_KEY = "scan_status"
 # Reciprocal-rank-fusion constant for merging rankings from different embedding spaces.
 _RRF_K = 60
 
@@ -90,8 +76,6 @@ def _text_for_embedding(text: str) -> str:
 class SlideProject:
     """Opens or creates a slidedesk project rooted at `folder`."""
 
-    EMBEDDING_MODEL = embeddings.DEFAULT_MODEL
-    IMAGE_EMBEDDING_MODEL = image_embeddings.MODEL
     CLIPSTRAL_MODEL = clipstral_embeddings.MODEL
 
     def __init__(self, folder: str | Path):
@@ -109,6 +93,10 @@ class SlideProject:
         self._status = {
             "running": False,
             "current_file": None,
+            "files_total": None,
+            "files_done": 0,
+            "images_total": None,
+            "images_done": 0,
             "last_run_started": None,
             "last_run_finished": None,
             "error": None,
@@ -118,7 +106,6 @@ class SlideProject:
         self.export_dir = Path(self._export_tempdir.name)
         self._export_lock = threading.Lock()
         self._export_number = 0
-        self._image_embedding_lock = threading.Lock()
         self._clipstral_embedding_lock = threading.Lock()
         self._renderer = images.BackgroundRenderer(self.cache_dir)
 
@@ -138,9 +125,7 @@ class SlideProject:
             if pptx_path.is_file():
                 images.delete_cached(pptx_path, len(slide_ids), self.cache_dir)
             with self._conn_lock, self.conn:
-                for table in ("slide_embeddings", "slide_image_embeddings",
-                              "slide_strip_image_embeddings",
-                              "slide_clipstral_text_embeddings",
+                for table in ("slide_clipstral_text_embeddings",
                               "slide_clipstral_image_embeddings"):
                     self.conn.executemany(
                         f"DELETE FROM {table} WHERE slide_id = ?", [(i,) for i in slide_ids]
@@ -158,8 +143,36 @@ class SlideProject:
         if self._scanner:
             self._scanner.stop()
 
+    def _stored_scan_status(self) -> dict:
+        row = self.conn.execute(
+            "SELECT value FROM meta WHERE key = ?", (_SCAN_STATUS_KEY,)
+        ).fetchone()
+        try:
+            stored = json.loads(row["value"]) if row is not None else None
+        except (TypeError, ValueError):
+            stored = None
+        return stored if isinstance(stored, dict) else {}
+
     def scan_status(self) -> dict:
-        return dict(self._status)
+        """Current scan progress, as written by whichever process is scanning."""
+        with self._conn_lock:
+            stored = self._stored_scan_status()
+        return {**self._status, **stored}
+
+    def update_scan_status(self, **changes) -> None:
+        """Update the scan status and share it with other processes via the DB."""
+        with self._conn_lock, self.conn:
+            status = {**self._status, **self._stored_scan_status(), **changes}
+            self.conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+                (_SCAN_STATUS_KEY, json.dumps(status)),
+            )
+            self._status = status
+
+    def reset_scan_status(self) -> None:
+        """Clear a status left behind by a scan process that did not exit cleanly."""
+        self.update_scan_status(running=False, current_file=None, files_total=None,
+                                files_done=0, images_total=None, images_done=0)
 
     def close(self) -> None:
         print("Closing SlideDesk project...")
@@ -283,12 +296,6 @@ class SlideProject:
         return [Slide.from_row(r) for r in rows]
 
     # -- semantic search --------------------------------------------------
-    def _embeddings_available(self) -> bool:
-        return embeddings.is_available()
-
-    def _embed(self, text: str) -> List[float]:
-        return embeddings.embed_local(text, embedding_model=self.EMBEDDING_MODEL)
-
     def enabled_embeddings(self) -> set:
         """Embedding kinds (keys of `EMBEDDING_KINDS`) used for indexing and search.
 
@@ -324,12 +331,7 @@ class SlideProject:
     def embedding_settings(self) -> List[dict]:
         """All embedding kinds with their description and whether they are enabled."""
         enabled = self.enabled_embeddings()
-        available = {
-            "clipstral": clipstral_embeddings.is_available(),
-            "text": self._embeddings_available(),
-            "image": image_embeddings.is_available(),
-            "strip_image": image_embeddings.is_available(),
-        }
+        available = {"clipstral": clipstral_embeddings.is_available()}
         return [
             {"key": key, "label": info["label"], "description": info["description"],
              "query": info["query"], "enabled": key in enabled, "available": available[key]}
@@ -337,20 +339,11 @@ class SlideProject:
         ]
 
     def embedding_status(self) -> dict:
-        """Report text and vision cache coverage without running inference."""
+        """Report Clipstral text and image cache coverage without running inference."""
         with self._conn_lock:
             total = self.conn.execute(
                 "SELECT COUNT(*) AS c FROM slides WHERE text != ''"
             ).fetchone()["c"]
-            done = self.conn.execute(
-                "SELECT COUNT(*) AS c FROM slide_embeddings WHERE model = ?",
-                (self.EMBEDDING_MODEL,),
-            ).fetchone()["c"]
-            image_rows = self.conn.execute(
-                "SELECT s.id, e.source_key FROM slides s "
-                "LEFT JOIN slide_image_embeddings e ON e.slide_id = s.id AND e.model = ?",
-                (self.IMAGE_EMBEDDING_MODEL,),
-            ).fetchall()
             clipstral_text_done = self.conn.execute(
                 "SELECT COUNT(*) AS c FROM slide_clipstral_text_embeddings WHERE model = ?",
                 (self.CLIPSTRAL_MODEL,),
@@ -361,13 +354,7 @@ class SlideProject:
                 "ON e.slide_id = s.id AND e.model = ?",
                 (self.CLIPSTRAL_MODEL,),
             ).fetchall()
-            strip_image_rows = self.conn.execute(
-                "SELECT s.id, e.source_key FROM slides s "
-                "LEFT JOIN slide_strip_image_embeddings e ON e.slide_id = s.id AND e.model = ?",
-                (self.IMAGE_EMBEDDING_MODEL,),
-            ).fetchall()
         keys = self._image_source_keys()
-        strip_keys = self._image_source_keys(strip=True)
 
         def current(rows, source_keys):
             return sum(
@@ -377,14 +364,6 @@ class SlideProject:
 
         enabled = self.enabled_embeddings()
         return {
-            "available": self._embeddings_available(), "enabled": "text" in enabled,
-            "total": total, "embedded": done,
-            "vision": {"available": image_embeddings.is_available(), "enabled": "image" in enabled,
-                       "total": len(image_rows), "embedded": current(image_rows, keys)},
-            "strip_vision": {"available": image_embeddings.is_available(),
-                             "enabled": "strip_image" in enabled,
-                             "total": len(strip_image_rows),
-                             "embedded": current(strip_image_rows, strip_keys)},
             "clipstral_text": {"available": clipstral_embeddings.is_available(),
                                "enabled": "clipstral" in enabled,
                                "total": total, "embedded": clipstral_text_done},
@@ -393,15 +372,6 @@ class SlideProject:
                                 "total": len(clipstral_image_rows),
                                 "embedded": current(clipstral_image_rows, keys)},
         }
-
-    def embed_pending(self, limit: int = 20, stop_event: Optional[threading.Event] = None) -> int:
-        """Compute and cache embeddings for up to `limit` slides that don't yet
-        have one for the current model. Returns the number of slides embedded.
-        """
-        if not self._embeddings_available():
-            return 0
-        return self._embed_texts_pending("slide_embeddings", self.EMBEDDING_MODEL,
-                                         self._embed, "text", limit, stop_event)
 
     def _embed_texts_pending(self, table: str, model: str, embed, label: str,
                              limit: int, stop_event) -> int:
@@ -443,8 +413,12 @@ class SlideProject:
             count += 1
         return count
 
-    def _image_source_key(self, slide_id: int, strip: bool = False) -> Optional[str]:
-        """Identify the rendered source, including changes to the .pptx file."""
+    def _image_source_key(self, slide_id: int) -> Optional[str]:
+        """Identify the rendered source, including changes to the .pptx file.
+
+        The trailing False (formerly the strip-layout flag) keeps keys of
+        existing projects valid.
+        """
         slide = self.slide(slide_id)
         if slide is None:
             return None
@@ -456,9 +430,9 @@ class SlideProject:
         except OSError:
             return None
         return repr((deck.pptx_path, stat.st_mtime_ns, stat.st_size,
-                     slide.index_in_deck, strip))
+                     slide.index_in_deck, False))
 
-    def _image_source_keys(self, strip: bool = False) -> dict:
+    def _image_source_keys(self) -> dict:
         """Bulk `_image_source_key` for all slides: one query and one stat per deck.
 
         File system access happens outside the DB lock, so status polling does not
@@ -481,29 +455,8 @@ class SlideProject:
             stat = stats[pptx_path]
             if stat is not None:
                 keys[row["id"]] = repr((pptx_path, stat.st_mtime_ns, stat.st_size,
-                                        row["index_in_deck"], strip))
+                                        row["index_in_deck"], False))
         return keys
-
-    def embed_images_pending(self, limit: int = 20, stop_event=None,
-                             strips=(False, True)) -> int:
-        """Cache all renderable slides, including hidden slides and empty text.
-
-        Rendering and inference run outside the DB lock. Recheck the source before
-        writing so a concurrent refresh cannot store an obsolete vector. The normal
-        and the strip-layout renderings (selected by `strips`) are embedded into
-        separate tables.
-        """
-        count = 0
-        with self._image_embedding_lock:
-            for strip in strips:
-                count += self._embed_images_pending(strip, limit - count, stop_event)
-        return count
-
-    def _embed_images_pending(self, strip: bool, limit: int, stop_event) -> int:
-        table = "slide_strip_image_embeddings" if strip else "slide_image_embeddings"
-        return self._embed_images_into(
-            table, self.IMAGE_EMBEDDING_MODEL, image_embeddings.embed_image, "image",
-            strip, limit, stop_event)
 
     def embed_clipstral_pending(self, limit: int = 20, stop_event=None) -> int:
         """Cache Clipstral embeddings of slide images and slide texts.
@@ -518,7 +471,7 @@ class SlideProject:
         with self._clipstral_embedding_lock:
             count = self._embed_images_into(
                 "slide_clipstral_image_embeddings", model, clipstral_embeddings.embed_image,
-                "Clipstral image", False, limit, stop_event)
+                "Clipstral image", limit, stop_event)
             if count < limit:
                 count += self._embed_texts_pending(
                     "slide_clipstral_text_embeddings", model,
@@ -526,9 +479,13 @@ class SlideProject:
                     "Clipstral text", limit - count, stop_event)
         return count
 
-    def _embed_images_into(self, table: str, model: str, embed, label: str, strip: bool,
+    def _embed_images_into(self, table: str, model: str, embed, label: str,
                            limit: int, stop_event) -> int:
-        """Cache `embed(image, model)` in `table` for slides whose rendering changed."""
+        """Cache `embed(image, model)` in `table` for slides whose rendering changed.
+
+        Rendering and inference run outside the DB lock. Recheck the source before
+        writing so a concurrent refresh cannot store an obsolete vector.
+        """
         count = 0
         if True:
             with self._conn_lock:
@@ -536,7 +493,7 @@ class SlideProject:
                     f"SELECT s.id, e.model, e.source_key FROM slides s "
                     f"LEFT JOIN {table} e ON e.slide_id = s.id ORDER BY s.id"
                 ).fetchall()
-            keys = self._image_source_keys(strip)
+            keys = self._image_source_keys()
             for row in rows:
                 if count >= limit or (stop_event is not None and stop_event.is_set()):
                     break
@@ -547,11 +504,9 @@ class SlideProject:
                 deck = self.deck(slide.deck_id) if slide else None
                 if slide and deck:
                     print(f"Computing {label} embedding: {Path(deck.pptx_path).name}, "
-                          f"slide {slide.index_in_deck + 1}"
-                          f"{' (strip layout)' if strip else ''}")
+                          f"slide {slide.index_in_deck + 1}")
                 try:
-                    with (self.slide_image(row["id"], layout=False) if strip
-                          else self.slide_image(row["id"])) as image:
+                    with self.slide_image(row["id"]) as image:
                         vector = embed(image, model)
                 except embeddings.EmbeddingError:
                     # Model/dependency failures affect every slide; retry next pass.
@@ -562,7 +517,7 @@ class SlideProject:
                 with self._conn_lock:
                     if stop_event is not None and stop_event.is_set():
                         break
-                    if self._image_source_key(row["id"], strip) != key:
+                    if self._image_source_key(row["id"]) != key:
                         continue
                     self.conn.execute(
                         f"INSERT INTO {table} "
@@ -576,30 +531,22 @@ class SlideProject:
                 count += 1
         return count
 
-    def _similar_cached(self, slide_id: int, image: bool = False, strip: bool = False,
-                        clipstral: Optional[str] = None,
+    def _similar_cached(self, slide_id: int, clipstral: str,
                         limit: Optional[int] = None) -> List[int]:
         """Slide ids ranked by cosine similarity within one embedding cache.
 
-        `clipstral` selects a Clipstral cache: "text" or "image".
+        `clipstral` selects a Clipstral cache, "text" or "image".
         """
         if clipstral == "image":
-            table, model, image, strip = ("slide_clipstral_image_embeddings",
-                                          self.CLIPSTRAL_MODEL, True, False)
+            table, model, image = ("slide_clipstral_image_embeddings",
+                                   self.CLIPSTRAL_MODEL, True)
         elif clipstral == "text":
-            table, model, image, strip = ("slide_clipstral_text_embeddings",
-                                          self.CLIPSTRAL_MODEL, False, False)
-        elif clipstral is not None:
-            raise ValueError(f"Unknown Clipstral modality: {clipstral!r}")
+            table, model, image = ("slide_clipstral_text_embeddings",
+                                   self.CLIPSTRAL_MODEL, False)
         else:
-            image = image or strip
-            if strip:
-                table = "slide_strip_image_embeddings"
-            else:
-                table = "slide_image_embeddings" if image else "slide_embeddings"
-            model = self.IMAGE_EMBEDDING_MODEL if image else self.EMBEDDING_MODEL
+            raise ValueError(f"Unknown Clipstral modality: {clipstral!r}")
         # Bulk keys: one query and one stat per deck instead of per candidate slide.
-        keys = self._image_source_keys(strip) if image else None
+        keys = self._image_source_keys() if image else None
         with self._conn_lock:
             row = self.conn.execute(
                 f"SELECT * FROM {table} WHERE slide_id = ? AND model = ?",
@@ -619,10 +566,9 @@ class SlideProject:
 
     def similar_slides(self, slide_id: int, top_k: int = 16,
                        kinds: Optional[set] = None) -> List[Slide]:
-        """Clipstral image, strip-layout image and image matches, then text matches.
+        """Clipstral image matches, then Clipstral text matches.
 
-        Reserve half the slots for visual matches
-        (Clipstral, then strip-layout, then regular). Fill unused slots from any
+        Reserve half the slots for visual matches. Fill unused slots from any
         cache without comparing scores from different embedding spaces. Only the
         `kinds` of embeddings are used (default: the enabled ones).
         """
@@ -636,26 +582,21 @@ class SlideProject:
                 return []
             return self._similar_cached(slide_id, limit=top_k, **options)
 
-        clip_visual = cached("clipstral", clipstral="image")
+        visual = cached("clipstral", clipstral="image")
         clip_textual = cached("clipstral", clipstral="text")
-        stripped = cached("strip_image", strip=True)
-        visual = cached("image", image=True)
-        textual = cached("text")
-        primary = list(dict.fromkeys(clip_visual + stripped + visual))
         ids = list(dict.fromkeys(
-            primary[:(top_k + 1) // 2] + clip_visual + stripped
-            + clip_textual + textual + visual))[:top_k]
+            visual[:(top_k + 1) // 2] + visual + clip_textual))[:top_k]
         slides = [self.slide(sid) for sid in ids]
         return [s for s in slides if s is not None]
 
     def _rank_query(self, query_vector: List[float], table: str, model: str,
-                    strip: Optional[bool], limit: int) -> List[int]:
+                    image: bool, limit: int) -> List[int]:
         """Slide ids in `table` ranked by cosine similarity to `query_vector`.
 
-        For image-derived caches (`strip` is not None) only vectors whose source
-        rendering is current are used.
+        For image-derived caches (`image`) only vectors whose source rendering
+        is current are used.
         """
-        keys = self._image_source_keys(strip) if strip is not None else None
+        keys = self._image_source_keys() if image else None
         with self._conn_lock:
             rows = self.conn.execute(
                 f"SELECT * FROM {table} WHERE model = ? ORDER BY slide_id", (model,)
@@ -675,17 +616,14 @@ class SlideProject:
         """
         kinds = self.enabled_embeddings() if kinds is None else set(kinds)
         rankings = []
-        if "text" in kinds:
-            rankings.append(self._rank_query(
-                self._embed(query), "slide_embeddings", self.EMBEDDING_MODEL, None, top_k))
         if "clipstral" in kinds:
             query_vector = clipstral_embeddings.embed_text(query, self.CLIPSTRAL_MODEL)
             rankings.append(self._rank_query(
                 query_vector, "slide_clipstral_image_embeddings", self.CLIPSTRAL_MODEL,
-                False, top_k))
+                True, top_k))
             rankings.append(self._rank_query(
                 query_vector, "slide_clipstral_text_embeddings", self.CLIPSTRAL_MODEL,
-                None, top_k))
+                False, top_k))
         if not rankings:
             raise embeddings.EmbeddingError(
                 "No embedding that supports semantic search is enabled. "

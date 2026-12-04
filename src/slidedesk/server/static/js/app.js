@@ -416,13 +416,26 @@
       const status = await res.json();
       const el = document.getElementById("scan-status");
       el.title = "";
-      if (status.running) {
+      const total = status.files_total;
+      if (status.running && total == null) {
+        showStatusProgress(el, "Looking for presentations…", null);
+      } else if (status.running && total > 0) {
+        const done = Math.min(status.files_done || 0, total);
+        const imagesTotal = status.images_total || 0;
+        const imagesDone = imagesTotal ? Math.min(status.images_done || 0, imagesTotal) : 0;
+        // The current deck contributes the share of its slide images already rendered.
+        const fileFraction = imagesTotal ? imagesDone / imagesTotal : 0;
+        const pct = Math.min(99, Math.floor(((done + fileFraction) / total) * 100));
         const currentFile = status.current_file || "";
-        const folder = currentFile.includes("/")
-          ? currentFile.slice(0, currentFile.lastIndexOf("/"))
-          : ".";
-        showStatusProgress(el, `Scanning… ${folder}`, null,
-          "Scanning… " + (currentFile || folder));
+        const imagesText = imagesTotal ? `${imagesDone}/${imagesTotal} images` : "";
+        showStatusProgress(el, `Indexing… ${done}/${total} files`, pct,
+          `Indexing presentations: ${done}/${total} files\n${imagesText}`
+          + (currentFile ? `\nCurrently indexing: ${currentFile}` : ""));
+      } else if (status.running && status.last_run_finished && !status.error) {
+        // A routine re-scan with nothing to index.
+        el.textContent = "Up to date";
+      } else if (status.running) {
+        el.textContent = "";
       } else if (status.error) {
         el.textContent = "Scan error: " + status.error;
       } else if (status.last_run_finished) {
@@ -441,7 +454,7 @@
       const status = await res.json();
       const el = document.getElementById("embedding-status");
       el.title = "";
-      const caches = [status, status.vision, status.strip_vision, status.clipstral_text, status.clipstral_image]
+      const caches = [status.clipstral_text, status.clipstral_image]
         .filter((cache) => cache && cache.available && cache.enabled);
       const total = caches.reduce((sum, cache) => sum + cache.total, 0);
       const embedded = caches.reduce((sum, cache) => sum + cache.embedded, 0);

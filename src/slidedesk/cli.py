@@ -100,6 +100,8 @@ def main(folder: str, host: str, port: int, no_browser: bool, scan_interval: flo
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
     project = SlideProject(folder)
+    # Before the scan subprocess starts, so it cannot overwrite fresh progress.
+    project.reset_scan_status()
     scan_proc = None if no_scan else _start_scan_process(folder, scan_interval)
     # After starting the scan subprocess, so both start up in parallel.
     _preload_torch()

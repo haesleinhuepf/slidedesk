@@ -90,6 +90,7 @@ def _scan_once(
     conn = project.conn
     root = project.folder
     seen_paths = set()
+    pending = set()
 
     target_path = None
     if deck_id is not None:
@@ -101,14 +102,36 @@ def _scan_once(
             return
         target_path = target["pptx_path"]
 
+    # First pass: find the decks that need (re)indexing, so progress can be reported.
+    project.update_scan_status(current_file=None, files_total=None, files_done=0,
+                               images_done=0, images_total=None)
+    with project._conn_lock:
+        known = {
+            row["pptx_path"]: (row["pptx_mtime"], row["load_failed"])
+            for row in conn.execute("SELECT pptx_path, pptx_mtime, load_failed FROM decks")
+        }
+    candidates = []
     for pptx_path in _iter_pptx_files(root):
         if stop_event and stop_event.is_set():
             break
         rel_pptx = _rel(root, pptx_path)
         if target_path is not None and rel_pptx != target_path:
             continue
+        try:
+            mtime = pptx_path.stat().st_mtime
+        except FileNotFoundError:
+            continue
+        candidates.append((pptx_path, rel_pptx))
+        previous = known.get(rel_pptx)
+        if force or previous is None or previous[0] != mtime:
+            pending.add(rel_pptx)
+    files_done = 0
+    project.update_scan_status(files_total=len(pending), files_done=0)
+
+    for pptx_path, rel_pptx in candidates:
+        if stop_event and stop_event.is_set():
+            break
         seen_paths.add(rel_pptx)
-        project._status["current_file"] = rel_pptx
         try:
             mtime = pptx_path.stat().st_mtime
         except FileNotFoundError:
@@ -124,6 +147,15 @@ def _scan_once(
             continue
         needs_reindex = force or row is None or row["pptx_mtime"] != mtime
         now = time.time()
+        if needs_reindex:
+            if rel_pptx in pending:
+                pending.discard(rel_pptx)
+            else:
+                # Changed on disk since the first pass.
+                project.update_scan_status(files_total=files_done + len(pending) + 1)
+            project.update_scan_status(current_file=rel_pptx, files_done=files_done,
+                                       images_done=0, images_total=None)
+            files_done += 1
 
         prs = None
         if needs_reindex:
@@ -149,9 +181,18 @@ def _scan_once(
                 continue
 
             # Cache images before the deck is added to the database.
-            for strip in (False, True):
+            # Each slide gets two images: the normal and the strip-layout rendering.
+            images_total = 2 * len(prs.slides)
+            project.update_scan_status(images_done=0, images_total=images_total)
+            for pass_index, strip in enumerate((False, True)):
+                def report(done, total, offset=pass_index * len(prs.slides)):
+                    try:
+                        project.update_scan_status(images_done=offset + done)
+                    except Exception as exc:  # progress must not fail the rendering
+                        log.warning("Could not store scan progress: %s", exc)
                 try:
-                    images.render_deck(pptx_path, project.cache_dir, strip=strip, stop_event=stop_event)
+                    images.render_deck(pptx_path, project.cache_dir, strip=strip,
+                                       stop_event=stop_event, on_progress=report)
                 except Exception as exc:
                     log.warning("Image caching failed for %s: %s", rel_pptx, exc)
                     break
@@ -175,13 +216,14 @@ def _scan_once(
                 _index_slides(conn, deck_id, pptx_path, prs)
             conn.commit()
 
+    project.update_scan_status(current_file=None, files_done=files_done,
+                               images_done=0, images_total=None)
     with project._conn_lock, conn:
         if target_path is not None:
             if target_path not in seen_paths:
                 # The deck's source .pptx is gone; drop the stale record.
                 conn.execute("DELETE FROM decks WHERE id = ?", (deck_id,))
                 conn.commit()
-            project._status["current_file"] = None
             return
 
         # Drop decks whose source .pptx has disappeared.
@@ -190,7 +232,6 @@ def _scan_once(
             if row["pptx_path"] not in seen_paths:
                 conn.execute("DELETE FROM decks WHERE id = ?", (row["id"],))
         conn.commit()
-        project._status["current_file"] = None
 
 
 class BackgroundScanner:
@@ -225,12 +266,7 @@ class BackgroundScanner:
                 # Re-read every pass: the settings may change in the GUI process.
                 enabled = self.project.enabled_embeddings()
                 count = 0
-                strips = [strip for strip, kind in ((False, "image"), (True, "strip_image"))
-                          if kind in enabled]
-                if strips:
-                    count = self.project.embed_images_pending(
-                        stop_event=self._stop_event, strips=strips)
-                if count == 0 and "clipstral" in enabled:
+                if "clipstral" in enabled:
                     count = self.project.embed_clipstral_pending(stop_event=self._stop_event)
             except Exception as exc:
                 log.warning("Background image embeddings failed: %s", exc)
@@ -240,18 +276,19 @@ class BackgroundScanner:
                 self._stop_event.wait(self.interval)
 
     def _run(self) -> None:
-        status = self.project._status
+        project = self.project
         while not self._stop_event.is_set():
-            status["running"] = True
-            status["last_run_started"] = time.time()
-            status["error"] = None
+            error = None
             try:
-                self.project.scan(stop_event=self._stop_event)
-                if "text" in self.project.enabled_embeddings():
-                    self.project.embed_pending(stop_event=self._stop_event)
+                project.update_scan_status(running=True, last_run_started=time.time(),
+                                           error=None)
+                project.scan(stop_event=self._stop_event)
             except Exception as exc:  # keep the loop alive across transient errors
                 log.exception("Scan failed")
-                status["error"] = str(exc)
-            status["last_run_finished"] = time.time()
-            status["running"] = False
+                error = str(exc)
+            try:
+                project.update_scan_status(running=False, current_file=None, error=error,
+                                           last_run_finished=time.time())
+            except Exception:
+                log.exception("Could not store scan status")
             self._stop_event.wait(self.interval)
