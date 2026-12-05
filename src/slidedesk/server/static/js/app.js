@@ -49,7 +49,7 @@
     slidesById: new Map(), // slide id -> { slide, deck }
     mode: "pool", // "pool" | "search" | "deck" | "similar"
     searchQuery: "",
-    searchMode: "keyword",
+    searchMode: "semantic", // matches the default option of #search-mode
     advancedSearch: false,
     searchOrder: [], // slide ids, relevance order (search mode)
     matchedSlideIds: new Set(),
@@ -1705,7 +1705,6 @@
     navigationRevision += 1;
     state.mode = "pool";
     state.searchQuery = "";
-    state.searchMode = "keyword";
     state.advancedSearch = false;
     state.searchOrder = [];
     state.matchedSlideIds = new Set();
@@ -1714,7 +1713,6 @@
     state.focusSlideId = null;
     state.showHidden = false;
     document.getElementById("search-box").value = "";
-    document.getElementById("search-mode").value = "keyword";
     document.getElementById("toggle-hidden").checked = false;
     hideContextMenu();
     render();
