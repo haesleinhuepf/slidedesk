@@ -86,6 +86,9 @@ image matches first, followed by Clipstral text matches,
 excluding duplicates. Any cache can supply results while the others are still
 being built or unavailable.
 
+Both show the best matches first; scrolling down to the end of the list loads
+further matches.
+
 ## Similar and related projects
 
 * [SlideFlow](https://github.com/michaelseliger/slideflow)

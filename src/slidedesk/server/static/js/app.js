@@ -39,6 +39,8 @@
   const AUTO_ZOOM_THRESHOLD = 0.7;
   const AUTO_ZOOM_TARGET = 0.95;
   const ZOOM_IDLE_MS = 350;
+  const RESULT_PAGE_SIZE = 24;
+  const LOAD_MORE_MARGIN_PX = 300; // load more results once the last row is this close to the bottom
 
   const state = {
     decks: [],
@@ -51,6 +53,9 @@
     advancedSearch: false,
     searchOrder: [], // slide ids, relevance order (search mode)
     matchedSlideIds: new Set(),
+    // Server-side ranking that further results are loaded from as the view nears its end:
+    // { id, mode: "search" | "similar", nextOffset, hasMore }, or null.
+    pagedResults: null,
     focusDeckId: null,
     focusSlideId: null,
     selection: new Set(),
@@ -76,6 +81,7 @@
   let lastTransform = d3.zoomIdentity;
   let viewTimer = null;
   let zoomIdleTimer = null;
+  let loadingMoreResults = false; // a further page of search/similarity results is being fetched
 
   // The slides form one reflowing list: columns follow from the zoom scale and
   // the viewport width, so zooming in shows fewer slides per row.
@@ -255,6 +261,7 @@
       canvas.style("transform", `translate(${t.x}px, ${t.y}px) scale(${t.k})`);
       updateZoomNav(t);
       if (!programmaticView && scaleChanged && event.sourceEvent) scheduleAutoZoom();
+      maybeLoadMoreResults(t);
     });
 
   function bindViewport() {
@@ -396,6 +403,9 @@
     state.decks.forEach((deck) => {
       deck.slides.forEach((slide) => state.slidesById.set(slide.id, { slide, deck }));
     });
+    const count = state.slidesById.size;
+    document.getElementById("search-box").placeholder =
+      `Search ${count.toLocaleString()} slide${count === 1 ? "" : "s"}`;
   }
 
   function showStatusProgress(el, label, value, detail = label) {
@@ -428,9 +438,9 @@
         const pct = Math.min(99, Math.floor(((done + fileFraction) / total) * 100));
         const currentFile = status.current_file || "";
         const imagesText = imagesTotal ? `${imagesDone}/${imagesTotal} images` : "";
-        showStatusProgress(el, `Indexing… ${done}/${total} files`, pct,
-          `Indexing presentations: ${done}/${total} files\n${imagesText}`
-          + (currentFile ? `\nCurrently indexing: ${currentFile}` : ""));
+        showStatusProgress(el, `Caching files… ${done}/${total} files`, pct,
+          `Caching files: ${done}/${total} files\n${imagesText}`
+          + (currentFile ? `\nCurrently caching: ${currentFile}` : ""));
       } else if (status.running && status.last_run_finished && !status.error) {
         // A routine re-scan with nothing to index.
         el.textContent = "Up to date";
@@ -640,6 +650,7 @@
       focusDeckId: state.focusDeckId,
       focusSlideId: state.focusSlideId,
       similarSlideIds: [...(state.similarSlideIds || [])],
+      pagedResults: state.pagedResults && { ...state.pagedResults },
       showHidden: state.showHidden,
       // The row wrapping depends on past zooms, so keep it with the transform.
       view: {
@@ -746,18 +757,18 @@
     hideContextMenu();
     const entry = state.slidesById.get(slideId);
     if (!entry) return;
-    let similar;
+    let page;
     try {
-      const res = await fetch(`/api/slides/${slideId}/similar`);
-      similar = await res.json();
+      const res = await fetch(`/api/slides/${slideId}/similar?limit=${RESULT_PAGE_SIZE}`);
+      page = await res.json();
       if (revision !== navigationRevision) return;
-      if (similar && !Array.isArray(similar) && similar.error) throw new Error(similar.error);
+      if (!res.ok || page.error) throw new Error(page.error || "request failed");
     } catch (err) {
       if (revision !== navigationRevision) return;
       window.alert("Could not load similar slides: " + err.message);
       return;
     }
-    if (!Array.isArray(similar) || similar.length === 0) {
+    if (!page.slides.length && !page.has_more) {
       window.alert("No similar slides found (this slide may not be embedded yet).");
       return;
     }
@@ -765,11 +776,67 @@
     saveLocation();
     const clickedPosition = clickedSlidePosition(el);
     state.mode = "similar";
-    state.similarSlideIds = similar.map((slide) => slide.id);
+    state.similarSlideIds = page.slides.map((slide) => slide.id);
+    state.pagedResults = pagedResultsFrom(page, "similar");
     state.focusSlideId = slideId;
-    startSimilarSimulation(entry.slide, similar);
+    startSimilarSimulation(entry.slide, page.slides);
     fitView(clickedPosition);
     recordLocation();
+  }
+
+  // -- loading further search / similarity results --------------------------
+  function pagedResultsFrom(page, mode) {
+    return { id: page.result_id, mode, nextOffset: page.next_offset, hasMore: page.has_more };
+  }
+
+  // True when the current view comes from a ranking with more results and the
+  // end of the shown slides is (nearly) on screen.
+  function needsMoreResults(transform) {
+    const paged = state.pagedResults;
+    if (!paged || !paged.hasMore || paged.mode !== state.mode) return false;
+    const bottom = renderedItems.reduce((max, item) => Math.max(max, item.y + CELL_H), 0);
+    return transform.y + bottom * transform.k <= viewport.clientHeight + LOAD_MORE_MARGIN_PX;
+  }
+
+  function maybeLoadMoreResults(transform = d3.zoomTransform(viewport)) {
+    if (!loadingMoreResults && needsMoreResults(transform)) loadMoreResults(state.pagedResults);
+  }
+
+  async function loadMoreResults(paged) {
+    loadingMoreResults = true;
+    const revision = navigationRevision;
+    let page = null;
+    try {
+      const res = await fetch(`/api/results/${encodeURIComponent(paged.id)}`
+        + `?offset=${paged.nextOffset}&limit=${RESULT_PAGE_SIZE}`);
+      const data = await res.json();
+      if (res.ok && !data.error) page = data;
+    } catch (err) {
+      /* treated like an expired result set below */
+    } finally {
+      loadingMoreResults = false;
+    }
+    // Drop the page if the user navigated elsewhere meanwhile.
+    if (revision !== navigationRevision || state.pagedResults !== paged) return;
+    if (!page) {
+      // The server forgot this ranking (many newer searches since): stop here.
+      state.pagedResults = { ...paged, hasMore: false };
+      return;
+    }
+    // Replace rather than mutate: the arrays may be shared with a history entry.
+    if (paged.mode === "similar") {
+      const known = new Set(state.similarSlideIds);
+      state.similarSlideIds = state.similarSlideIds.concat(
+        page.slides.map((s) => s.id).filter((id) => !known.has(id)));
+    } else {
+      const added = page.slides.map((s) => s.id).filter((id) => !state.matchedSlideIds.has(id));
+      state.searchOrder = state.searchOrder.concat(added);
+      state.matchedSlideIds = new Set([...state.matchedSlideIds, ...added]);
+    }
+    state.pagedResults = pagedResultsFrom(page, paged.mode);
+    render();
+    // Keep going while the view is not filled yet, e.g. if the page held only hidden slides.
+    maybeLoadMoreResults();
   }
 
   async function copySlideToClipboard(slideId) {
@@ -1345,35 +1412,43 @@
       state.mode = "pool";
       state.matchedSlideIds = new Set();
       state.searchOrder = [];
+      state.pagedResults = null;
       render();
       fitView();
       recordLocation();
       return;
     }
     const mode = document.getElementById("search-mode").value;
-    const endpoint = mode === "semantic" ? "/api/search/semantic" : "/api/search";
-    const res = await fetch(`${endpoint}?q=${encodeURIComponent(query)}`);
-    const results = await res.json();
-    if (revision !== navigationRevision) return;
-    if (results && !Array.isArray(results) && results.error) {
-      window.alert("Search failed: " + results.error);
-      return;
+    let order;
+    let pagedResults = null;
+    if (mode === "semantic") {
+      // Semantic search ranks all slides; further pages load while scrolling down.
+      const res = await fetch(`/api/search/semantic?q=${encodeURIComponent(query)}&limit=${RESULT_PAGE_SIZE}`);
+      const page = await res.json();
+      if (revision !== navigationRevision) return;
+      if (!res.ok || page.error) {
+        window.alert("Search failed: " + (page.error || "request failed"));
+        return;
+      }
+      order = page.slides.map((s) => s.id);
+      pagedResults = pagedResultsFrom(page, "search");
+    } else {
+      const res = await fetch(`/api/search?q=${encodeURIComponent(query)}`);
+      const results = await res.json();
+      if (revision !== navigationRevision) return;
+      if (results && !Array.isArray(results) && results.error) {
+        window.alert("Search failed: " + results.error);
+        return;
+      }
+      order = results.flatMap((deck) => (deck.matched_slides || []).map((s) => s.id));
     }
-    const order = [];
-    const matched = new Set();
-    results.forEach((deck) => {
-      (deck.matched_slides || []).forEach((s) => {
-        order.push(s.id);
-        matched.add(s.id);
-      });
-    });
     saveLocation();
     state.searchQuery = query;
     state.searchMode = mode;
     state.advancedSearch = false;
-    state.advancedSearch = false;
     state.searchOrder = order;
-    state.matchedSlideIds = matched;
+    state.matchedSlideIds = new Set(order);
+    state.pagedResults = pagedResults;
     state.mode = "search";
     render();
     fitView();
@@ -1478,6 +1553,7 @@
     state.advancedSearch = true;
     state.searchOrder = [];
     state.matchedSlideIds = new Set();
+    state.pagedResults = null;
     state.mode = "search";
     render();
     fitView();
@@ -1633,6 +1709,7 @@
     state.advancedSearch = false;
     state.searchOrder = [];
     state.matchedSlideIds = new Set();
+    state.pagedResults = null;
     state.focusDeckId = null;
     state.focusSlideId = null;
     state.showHidden = false;

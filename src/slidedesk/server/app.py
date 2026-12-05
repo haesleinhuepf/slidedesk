@@ -29,6 +29,14 @@ def create_app(project: SlideProject, *, scan_enabled: bool = True, on_shutdown=
     # Recent /api/decks versions -> {deck_id: revision}, for incremental updates.
     deck_snapshots = OrderedDict()
     deck_snapshots_lock = threading.Lock()
+    # Full rankings (slide ids) of recent semantic searches and similarity
+    # queries, so the browser can load further results page by page. A few are
+    # kept, not just the latest, so going back in the browser history still works.
+    result_sets = OrderedDict()
+    result_sets_lock = threading.Lock()
+    max_result_sets = 8
+    default_page_size = 24
+    max_page_size = 200
 
     def deck_file_exists(deck):
         return deck is not None and (project.folder / deck.pptx_path).is_file()
@@ -250,33 +258,90 @@ def create_app(project: SlideProject, *, scan_enabled: bool = True, on_shutdown=
             results.append(payload)
         return jsonify(results)
 
+    def page_args():
+        """`offset` and `limit` query arguments of a result page, or None if invalid."""
+        try:
+            offset = int(request.args.get("offset", 0))
+            limit = int(request.args.get("limit", default_page_size))
+        except ValueError:
+            return None
+        if offset < 0 or not 1 <= limit <= max_page_size:
+            return None
+        return offset, limit
+
+    def store_result_set(slide_ids, group_by_deck):
+        result_id = uuid.uuid4().hex
+        with result_sets_lock:
+            result_sets[result_id] = {"ids": list(slide_ids), "group_by_deck": group_by_deck}
+            while len(result_sets) > max_result_sets:
+                result_sets.popitem(last=False)
+        return result_id
+
+    def result_page(result_id, offset, limit):
+        """One page of a stored result set, or None if it expired.
+
+        Slides of decks whose file is missing are left out, so a page may hold
+        fewer than `limit` slides even when more follow (see `has_more`).
+        """
+        with result_sets_lock:
+            result_set = result_sets.get(result_id)
+            if result_set is None:
+                return None
+            result_sets.move_to_end(result_id)
+        ids = result_set["ids"]
+        page_ids = ids[offset:offset + limit]
+        available_decks = {}
+        slides = []
+        for slide in (project.slide(sid) for sid in page_ids):
+            if slide is None:
+                continue
+            if slide.deck_id not in available_decks:
+                available_decks[slide.deck_id] = deck_file_exists(project.deck(slide.deck_id))
+            if available_decks[slide.deck_id]:
+                slides.append(slide)
+        if result_set["group_by_deck"]:
+            # Within the page, show each deck's matches together, decks ordered
+            # by their best-matching slide.
+            by_deck = {}
+            for slide in slides:
+                by_deck.setdefault(slide.deck_id, []).append(slide)
+            slides = [slide for group in by_deck.values() for slide in group]
+        next_offset = min(offset + limit, len(ids))
+        return {
+            "result_id": result_id,
+            "slides": [slide_to_json(s) for s in slides],
+            "next_offset": next_offset,
+            "has_more": next_offset < len(ids),
+            "total": len(ids),
+        }
+
+    @app.get("/api/results/<result_id>")
+    def api_result_page(result_id):
+        """Further slides of a semantic search or similarity query, by `offset` and `limit`."""
+        args = page_args()
+        if args is None:
+            return jsonify({"error": f"offset must be >= 0 and limit between 1 and {max_page_size}"}), 400
+        page = result_page(result_id, *args)
+        if page is None:
+            return jsonify({"error": "result set expired; search again"}), 404
+        return jsonify(page)
+
     @app.get("/api/search/semantic")
     def api_search_semantic():
+        """First page of a semantic search; further pages from /api/results/<result_id>."""
         query = request.args.get("q", "").strip()
+        args = page_args()
         if not query:
-            return jsonify([])
+            return jsonify({"error": "q must be a non-empty string"}), 400
+        if args is None:
+            return jsonify({"error": f"offset must be >= 0 and limit between 1 and {max_page_size}"}), 400
         try:
-            slides = project.search_semantic(query)
+            slide_ids = project.semantic_slide_ids(query)
         except embeddings.EmbeddingError as exc:
             return jsonify({"error": str(exc)}), 400
         except Exception as exc:
             return jsonify({"error": str(exc)}), 502
-        rank = {slide.id: i for i, slide in enumerate(slides)}
-        by_deck = {}
-        for slide in slides:
-            by_deck.setdefault(slide.deck_id, []).append(slide_to_json(slide))
-        results = []
-        for deck_id, matched_slides in by_deck.items():
-            deck = project.deck(deck_id)
-            if not deck_file_exists(deck):
-                continue
-            payload = deck_to_json(deck)
-            payload["matched_slides"] = matched_slides
-            payload["slides"] = [slide_to_json(s) for s in project.slides(deck_id)]
-            results.append(payload)
-        # keep decks ordered by their best-matching (highest-scored) slide
-        results.sort(key=lambda d: min(rank[s["id"]] for s in d["matched_slides"]))
-        return jsonify(results)
+        return jsonify(result_page(store_result_set(slide_ids, group_by_deck=True), *args))
 
     @app.post("/api/search/advanced/generate-list")
     def api_advanced_search_generate_list():
@@ -353,18 +418,18 @@ def create_app(project: SlideProject, *, scan_enabled: bool = True, on_shutdown=
 
     @app.get("/api/slides/<int(signed=True):slide_id>/similar")
     def api_slide_similar(slide_id):
+        """First page of similar slides; further pages from /api/results/<result_id>."""
         source = project.slide(slide_id)
         if source is None or not deck_file_exists(project.deck(source.deck_id)):
             return jsonify({"error": "slide not found"}), 404
+        args = page_args()
+        if args is None:
+            return jsonify({"error": f"offset must be >= 0 and limit between 1 and {max_page_size}"}), 400
         try:
-            slides = project.similar_slides(slide_id)
+            slide_ids = project.similar_slide_ids(slide_id)
         except Exception as exc:
             return jsonify({"error": str(exc)}), 502
-        available_decks = {
-            deck_id: deck_file_exists(project.deck(deck_id))
-            for deck_id in {s.deck_id for s in slides}
-        }
-        return jsonify([slide_to_json(s) for s in slides if available_decks[s.deck_id]])
+        return jsonify(result_page(store_result_set(slide_ids, group_by_deck=False), *args))
 
     @app.get("/api/embeddings/status")
     def api_embeddings_status():

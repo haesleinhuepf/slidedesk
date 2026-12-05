@@ -97,6 +97,20 @@ def test_similar_slides_use_only_enabled_embeddings(project):
     assert [s.id for s in project.similar_slides(1, kinds={"clipstral"})] == [3, 2, 4]
 
 
+def test_full_rankings_extend_the_top_k_results(project, monkeypatch):
+    model = project.CLIPSTRAL_MODEL
+    insert(project, "slide_clipstral_image_embeddings",
+           {1: [1, 0], 2: [0, 1], 3: [0.9, 0.1]}, model, source_key=True)
+    insert(project, "slide_clipstral_text_embeddings", {1: [1, 0], 4: [0.8, 0.2]}, model)
+    monkeypatch.setattr(clipstral_embeddings, "embed_text", Mock(return_value=[1.0, 0.0]))
+
+    assert project.similar_slide_ids(1) == [3, 2, 4]
+    assert project.similar_slide_ids(1, top_k=2) == [s.id for s in project.similar_slides(1, top_k=2)]
+    ranking = project.semantic_slide_ids("cells")
+    assert sorted(ranking) == [1, 2, 3, 4]
+    assert ranking[:2] == [s.id for s in project.search_semantic("cells", top_k=2)]
+
+
 @pytest.mark.parametrize("enabled, expected", [
     (["clipstral"], {"embed_clipstral_pending"}),
     ([], set()),
