@@ -1,9 +1,19 @@
 from unittest.mock import Mock
 
+import pytest
 from click.testing import CliRunner
 
-from slidedesk import SlideProject
+from slidedesk import SlideProject, clipstral_embeddings
 from slidedesk.cli import main
+
+
+@pytest.fixture(autouse=True)
+def preload(monkeypatch):
+    """Never load the real Clipstral model in CLI tests."""
+    preload = Mock()
+    monkeypatch.setattr(clipstral_embeddings, "preload", preload)
+    monkeypatch.setattr(clipstral_embeddings, "is_available", lambda: True)
+    return preload
 
 
 def test_no_scan_serves_existing_database(tmp_path, monkeypatch):
@@ -72,17 +82,40 @@ def test_scan_only_skips_server(tmp_path, monkeypatch):
     run.assert_not_called()
 
 
-def test_serve_imports_torch_before_starting_server(tmp_path, monkeypatch):
+def test_serve_imports_torch_and_model_before_starting_server(tmp_path, monkeypatch, preload):
     calls = []
     monkeypatch.setattr("slidedesk.cli.importlib", Mock(import_module=calls.append))
+    preload.side_effect = calls.append
     monkeypatch.setattr("flask.Flask.run", lambda app, **kwargs: calls.append("run"))
     result = CliRunner().invoke(main, [str(tmp_path), "--no-browser", "--no-scan"])
     assert result.exit_code == 0, result.exception
-    assert calls == ["torch", "run"]
+    assert calls == ["torch", clipstral_embeddings.MODEL, "run"]
 
 
-def test_serve_starts_without_torch(tmp_path, monkeypatch):
+def test_serve_starts_without_torch(tmp_path, monkeypatch, preload):
     monkeypatch.setattr("slidedesk.cli.importlib", Mock(import_module=Mock(side_effect=ImportError)))
+    run = Mock()
+    monkeypatch.setattr("flask.Flask.run", run)
+    result = CliRunner().invoke(main, [str(tmp_path), "--no-browser", "--no-scan"])
+    assert result.exit_code == 0, result.exception
+    run.assert_called_once()
+    preload.assert_not_called()
+
+
+def test_serve_skips_model_when_clipstral_disabled(tmp_path, monkeypatch, preload):
+    project = SlideProject(tmp_path)
+    project.set_enabled_embeddings([])
+    project.close()
+    monkeypatch.setattr("slidedesk.cli.importlib", Mock())
+    monkeypatch.setattr("flask.Flask.run", Mock())
+    result = CliRunner().invoke(main, [str(tmp_path), "--no-browser", "--no-scan"])
+    assert result.exit_code == 0, result.exception
+    preload.assert_not_called()
+
+
+def test_serve_starts_when_model_loading_fails(tmp_path, monkeypatch, preload):
+    preload.side_effect = clipstral_embeddings.EmbeddingError("offline")
+    monkeypatch.setattr("slidedesk.cli.importlib", Mock())
     run = Mock()
     monkeypatch.setattr("flask.Flask.run", run)
     result = CliRunner().invoke(main, [str(tmp_path), "--no-browser", "--no-scan"])

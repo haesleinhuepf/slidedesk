@@ -12,6 +12,7 @@ import webbrowser
 
 import click
 
+from . import clipstral_embeddings
 from .project import SlideProject
 
 
@@ -38,13 +39,27 @@ def _stop_scan_process(proc: subprocess.Popen, timeout: float = 15.0) -> None:
         pass
 
 
-def _preload_torch() -> None:
+def _preload_torch() -> bool:
     """Import torch up front so the first similarity or semantic search doesn't pay for it."""
     print("Loading torch...")
     try:
         importlib.import_module("torch")
     except ImportError:
         logging.getLogger(__name__).warning("torch is not installed; embedding search is unavailable.")
+        return False
+    return True
+
+
+def _preload_clipstral(project: SlideProject) -> None:
+    """Load the Clipstral text encoder so the first semantic search doesn't pay for it."""
+    try:
+        if "clipstral" not in project.enabled_embeddings() or not clipstral_embeddings.is_available():
+            return
+        print("Loading Clipstral model...")
+        clipstral_embeddings.preload(project.CLIPSTRAL_MODEL)
+    except Exception as exc:
+        # The server still works; searches retry loading the model on demand.
+        logging.getLogger(__name__).warning("Could not preload the Clipstral model: %s", exc)
 
 
 def _run_scan_only(folder: str, scan_interval: float) -> None:
@@ -104,7 +119,8 @@ def main(folder: str, host: str, port: int, no_browser: bool, scan_interval: flo
     project.reset_scan_status()
     scan_proc = None if no_scan else _start_scan_process(folder, scan_interval)
     # After starting the scan subprocess, so both start up in parallel.
-    _preload_torch()
+    if _preload_torch():
+        _preload_clipstral(project)
 
     app = create_app(
         project,

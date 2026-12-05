@@ -122,6 +122,15 @@ def test_failures_raise_embedding_error(monkeypatch):
     monkeypatch.setattr(clipstral_embeddings, "_load", Mock(side_effect=OSError("offline")))
     with pytest.raises(embeddings.EmbeddingError):
         clipstral_embeddings.embed_text("x")
+    with pytest.raises(embeddings.EmbeddingError):
+        clipstral_embeddings.preload()
+
+
+def test_preload_loads_text_encoder(monkeypatch):
+    load = Mock()
+    monkeypatch.setattr(clipstral_embeddings, "_load", load)
+    clipstral_embeddings.preload()
+    load.assert_called_once_with(clipstral_embeddings.MODEL)
 
 
 def test_unrenderable_slides_do_not_starve_others(project, monkeypatch):

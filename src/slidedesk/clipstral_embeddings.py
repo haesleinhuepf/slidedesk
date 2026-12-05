@@ -61,6 +61,15 @@ def _load(model: str, image: bool = False):
     return _models[cache_key]
 
 
+def preload(model: str = MODEL) -> None:
+    """Load the text encoder now, so the first semantic search doesn't wait for it."""
+    with _lock:
+        try:
+            _load(model)
+        except Exception as exc:
+            raise EmbeddingError(f"Clipstral model loading failed: {exc}") from exc
+
+
 def _to_list(features) -> List[float]:
     # Transformers 5 may return a model output instead of a tensor.
     if hasattr(features, "pooler_output"):
