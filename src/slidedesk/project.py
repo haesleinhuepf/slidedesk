@@ -564,33 +564,31 @@ class SlideProject:
         order = embeddings.rank_by_cosine(target, [r["vector"] for r in rows], limit)
         return [rows[i]["slide_id"] for i in order]
 
-    def similar_slides(self, slide_id: int, top_k: int = 16,
-                       kinds: Optional[set] = None) -> List[Slide]:
-        """Clipstral image matches, then Clipstral text matches.
+    def similar_slide_ids(self, slide_id: int, top_k: Optional[int] = None,
+                          kinds: Optional[set] = None) -> List[int]:
+        """Ids of slides similar to `slide_id`, best first; all of them by default.
 
-        Reserve half the slots for visual matches. Fill unused slots from any
-        cache without comparing scores from different embedding spaces. Only the
-        `kinds` of embeddings are used (default: the enabled ones).
+        Clipstral image matches come first, then slides found only by Clipstral
+        text matches, without comparing scores from different embedding spaces.
+        Only the `kinds` of embeddings are used (default: the enabled ones).
         """
-        if top_k <= 0:
+        if top_k is not None and top_k <= 0:
             return []
         kinds = self.enabled_embeddings() if kinds is None else set(kinds)
+        if "clipstral" not in kinds:
+            return []
+        visual = self._similar_cached(slide_id, "image", limit=top_k)
+        textual = self._similar_cached(slide_id, "text", limit=top_k)
+        return list(dict.fromkeys(visual + textual))[:top_k]
 
-        def cached(kind, **options):
-            # The merge below never uses more than top_k entries of any list.
-            if kind not in kinds:
-                return []
-            return self._similar_cached(slide_id, limit=top_k, **options)
-
-        visual = cached("clipstral", clipstral="image")
-        clip_textual = cached("clipstral", clipstral="text")
-        ids = list(dict.fromkeys(
-            visual[:(top_k + 1) // 2] + visual + clip_textual))[:top_k]
-        slides = [self.slide(sid) for sid in ids]
+    def similar_slides(self, slide_id: int, top_k: int = 16,
+                       kinds: Optional[set] = None) -> List[Slide]:
+        """The `top_k` most similar slides, as ranked by `similar_slide_ids`."""
+        slides = [self.slide(sid) for sid in self.similar_slide_ids(slide_id, top_k, kinds)]
         return [s for s in slides if s is not None]
 
     def _rank_query(self, query_vector: List[float], table: str, model: str,
-                    image: bool, limit: int) -> List[int]:
+                    image: bool, limit: Optional[int]) -> List[int]:
         """Slide ids in `table` ranked by cosine similarity to `query_vector`.
 
         For image-derived caches (`image`) only vectors whose source rendering
@@ -608,7 +606,13 @@ class SlideProject:
 
     def search_semantic(self, query: str, top_k: int = 20,
                         kinds: Optional[set] = None) -> List[Slide]:
-        """Embedding-based semantic search over cached slide vectors, best matches first.
+        """The `top_k` best semantic matches, as ranked by `semantic_slide_ids`."""
+        slides = [self.slide(sid) for sid in self.semantic_slide_ids(query, top_k, kinds)]
+        return [s for s in slides if s is not None]
+
+    def semantic_slide_ids(self, query: str, top_k: Optional[int] = None,
+                           kinds: Optional[set] = None) -> List[int]:
+        """Ids of embedded slides by semantic match to `query`, best first; all by default.
 
         Searches every cache of the `kinds` (default: the enabled ones) that can
         be matched against a text query. Rankings from different caches are
@@ -633,9 +637,7 @@ class SlideProject:
             for rank, slide_id in enumerate(ranking):
                 scores[slide_id] = scores.get(slide_id, 0.0) + 1.0 / (_RRF_K + rank + 1)
         # Stable sort: ties keep the order of the first ranking they appeared in.
-        ids = sorted(scores, key=lambda sid: -scores[sid])[:top_k]
-        slides = [self.slide(sid) for sid in ids]
-        return [s for s in slides if s is not None]
+        return sorted(scores, key=lambda sid: -scores[sid])[:top_k]
 
     # -- rendering --------------------------------------------------------
     def slide_image(self, slide_id: int, layout: bool = True) -> Image.Image:

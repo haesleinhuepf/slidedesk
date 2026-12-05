@@ -28,10 +28,9 @@ def indexed_project(tmp_path):
         project.close()
 
 
-@pytest.mark.parametrize("url", ["/api/decks", "/api/search?q=match", "/api/search/semantic?q=match"])
-def test_deck_lists_exclude_missing_files(indexed_project, monkeypatch, url):
+@pytest.mark.parametrize("url", ["/api/decks", "/api/search?q=match"])
+def test_deck_lists_exclude_missing_files(indexed_project, url):
     project = indexed_project
-    monkeypatch.setattr(project, "search_semantic", lambda query: project.search(query))
     client = create_app(project).test_client()
 
     response = client.get(url)
@@ -78,17 +77,80 @@ def test_open_deck_actions_launch_selected_file(indexed_project, monkeypatch):
 
 def test_similar_slides_exclude_missing_files(indexed_project, monkeypatch):
     project = indexed_project
-    slides = project.search("match")
-    monkeypatch.setattr(project, "similar_slides", lambda slide_id: slides)
+    slide_ids = [s.id for s in project.search("match")]
+    monkeypatch.setattr(project, "similar_slide_ids", lambda slide_id: slide_ids)
     client = create_app(project).test_client()
     available = next(d for d in project.decks() if d.name == "available.pptx")
     source = project.slides(available.id)[0]
 
     response = client.get(f"/api/slides/{source.id}/similar")
     assert response.status_code == 200
-    assert [s["id"] for s in response.get_json()] == [source.id]
+    page = response.get_json()
+    assert [s["id"] for s in page["slides"]] == [source.id]
+    assert page["has_more"] is False and page["total"] == 3
     (project.folder / available.pptx_path).unlink()
     assert client.get(f"/api/slides/{source.id}/similar").status_code == 404
+
+
+def many_slides_project(tmp_path):
+    project = SlideProject(tmp_path)
+    for name in ("a.pptx", "b.pptx"):
+        (tmp_path / name).touch()
+        deck_id = project.conn.execute(
+            "INSERT INTO decks (pptx_path, pptx_mtime) VALUES (?, 0)", (name,)
+        ).lastrowid
+        for index in range(5):
+            project.conn.execute(
+                "INSERT INTO slides (deck_id, index_in_deck, text) VALUES (?, ?, 'x')",
+                (deck_id, index),
+            )
+    project.conn.commit()
+    return project
+
+
+def test_semantic_search_pages_through_the_full_ranking(tmp_path, monkeypatch):
+    project = many_slides_project(tmp_path)
+    try:
+        # Alternate decks: a1 b6 a2 b7 ... (ids 1-5 in a.pptx, 6-10 in b.pptx).
+        ranking = [i for pair in zip(range(1, 6), range(6, 11)) for i in pair]
+        queries = []
+        monkeypatch.setattr(project, "semantic_slide_ids",
+                            lambda query: queries.append(query) or ranking)
+        client = create_app(project).test_client()
+
+        first = client.get("/api/search/semantic?q=cells&limit=4").get_json()
+        # Each page groups its slides by deck, decks ordered by their best match.
+        assert [s["id"] for s in first["slides"]] == [1, 2, 6, 7]
+        assert first["next_offset"] == 4 and first["has_more"] is True and first["total"] == 10
+
+        (tmp_path / "b.pptx").unlink()
+        url = f"/api/results/{first['result_id']}"
+        second = client.get(f"{url}?offset=4&limit=4").get_json()
+        assert [s["id"] for s in second["slides"]] == [3, 4]
+        last = client.get(f"{url}?offset=8&limit=4").get_json()
+        assert [s["id"] for s in last["slides"]] == [5]
+        assert last["next_offset"] == 10 and last["has_more"] is False
+        assert queries == ["cells"]  # pages come from the stored ranking
+
+        for args in ("offset=-1", "limit=0", "limit=1000", "limit=x"):
+            assert client.get(f"{url}?{args}").status_code == 400
+        assert client.get("/api/results/unknown").status_code == 404
+        assert client.get("/api/search/semantic?q=").status_code == 400
+    finally:
+        project.close()
+
+
+def test_result_sets_expire_after_newer_searches(tmp_path, monkeypatch):
+    project = many_slides_project(tmp_path)
+    try:
+        monkeypatch.setattr(project, "semantic_slide_ids", lambda query: [1, 2, 3])
+        client = create_app(project).test_client()
+        ids = [client.get(f"/api/search/semantic?q=q{i}&limit=1").get_json()["result_id"]
+               for i in range(9)]
+        assert client.get(f"/api/results/{ids[0]}?offset=1").status_code == 404
+        assert all(client.get(f"/api/results/{i}?offset=1").status_code == 200 for i in ids[1:])
+    finally:
+        project.close()
 
 
 def test_advanced_search_generation_endpoint(indexed_project, monkeypatch):
