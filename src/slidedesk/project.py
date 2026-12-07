@@ -18,7 +18,7 @@ from PIL import Image
 from pptx import Presentation
 from pptx.slide import Slide as PptxSlide
 
-from . import clipstral_embeddings, convert, db, embeddings, images, pptx_tools
+from . import clipstral_embeddings, convert, db, embeddings, images, pptx_tools, slide_types
 from .models import Deck, Slide
 from .scanner import BackgroundScanner, scan_once
 
@@ -41,6 +41,18 @@ DEFAULT_ENABLED_EMBEDDINGS = frozenset({"clipstral"})
 _ENABLED_EMBEDDINGS_KEY = "enabled_embeddings"
 # Scan progress, stored in the DB so the GUI process can see the scan subprocess.
 _SCAN_STATUS_KEY = "scan_status"
+# Which slides are searched: slide types (keys of `slide_types.SLIDE_TYPES`) and
+# orientation (a key of `ORIENTATIONS`). Also applies to similar slides.
+_SEARCH_FILTERS_KEY = "search_filters"
+ORIENTATIONS = {
+    "all": "All slides",
+    "landscape": "Landscape slides",
+    "portrait": "Portrait slides",
+}
+DEFAULT_SEARCH_FILTERS = {
+    "slide_types": list(slide_types.DEFAULT_SEARCH_TYPES),
+    "orientation": "landscape",
+}
 # Reciprocal-rank-fusion constant for merging rankings from different embedding spaces.
 _RRF_K = 60
 
@@ -77,6 +89,7 @@ class SlideProject:
     """Opens or creates a slidedesk project rooted at `folder`."""
 
     CLIPSTRAL_MODEL = clipstral_embeddings.MODEL
+    SLIDE_TYPE_MODEL = slide_types.MODEL
 
     def __init__(self, folder: str | Path):
         self.folder = Path(folder).expanduser().resolve()
@@ -126,7 +139,7 @@ class SlideProject:
                 images.delete_cached(pptx_path, len(slide_ids), self.cache_dir)
             with self._conn_lock, self.conn:
                 for table in ("slide_clipstral_text_embeddings",
-                              "slide_clipstral_image_embeddings"):
+                              "slide_clipstral_image_embeddings", "slide_types"):
                     self.conn.executemany(
                         f"DELETE FROM {table} WHERE slide_id = ?", [(i,) for i in slide_ids]
                     )
@@ -284,8 +297,12 @@ class SlideProject:
                 (int(hidden), int(hidden), deck_id),
             )
 
-    def search(self, query: str) -> List[Slide]:
-        """Full-text search over slide text, newest decks first."""
+    def search(self, query: str, filters: Optional[dict] = None) -> List[Slide]:
+        """Full-text search over slide text, in deck order.
+
+        Only slides passing the search `filters` (default: the stored ones) are returned.
+        """
+        allowed = self._allowed_slide_ids(filters)
         with self._conn_lock:
             rows = self.conn.execute(
                 "SELECT slides.* FROM slides_fts "
@@ -293,7 +310,141 @@ class SlideProject:
                 "WHERE slides_fts MATCH ? ORDER BY slides.deck_id, slides.index_in_deck",
                 (query,),
             ).fetchall()
-        return [Slide.from_row(r) for r in rows]
+        return [Slide.from_row(r) for r in rows if allowed is None or r["id"] in allowed]
+
+    # -- search filters -----------------------------------------------------
+    def search_filters(self) -> dict:
+        """Slide types and orientation considered when searching.
+
+        Stored in the project DB, like the embedding settings.
+        """
+        with self._conn_lock:
+            row = self.conn.execute(
+                "SELECT value FROM meta WHERE key = ?", (_SEARCH_FILTERS_KEY,)
+            ).fetchone()
+        try:
+            stored = json.loads(row["value"]) if row is not None else {}
+        except (TypeError, ValueError):
+            stored = {}
+        if not isinstance(stored, dict):
+            stored = {}
+        filters = dict(DEFAULT_SEARCH_FILTERS)
+        types = stored.get("slide_types")
+        if isinstance(types, list) and all(t in slide_types.SLIDE_TYPES for t in types):
+            filters["slide_types"] = [t for t in slide_types.SLIDE_TYPES if t in types]
+        if stored.get("orientation") in ORIENTATIONS:
+            filters["orientation"] = stored["orientation"]
+        return filters
+
+    @staticmethod
+    def validate_search_filters(types, orientation) -> dict:
+        """Normalized search filters; raises ValueError for invalid values."""
+        types = list(types)
+        unknown = [t for t in types if t not in slide_types.SLIDE_TYPES]
+        if unknown:
+            raise ValueError(f"Unknown slide type(s): {', '.join(map(str, unknown))}")
+        if not types:
+            raise ValueError("Select at least one slide type")
+        if orientation not in ORIENTATIONS:
+            raise ValueError(f"Unknown orientation: {orientation}")
+        return {"slide_types": [t for t in slide_types.SLIDE_TYPES if t in types],
+                "orientation": orientation}
+
+    def set_search_filters(self, types=None, orientation: Optional[str] = None) -> None:
+        """Persist the searched slide types and orientation; None keeps a value."""
+        current = self.search_filters()
+        filters = self.validate_search_filters(
+            current["slide_types"] if types is None else types,
+            current["orientation"] if orientation is None else orientation)
+        with self._conn_lock, self.conn:
+            self.conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+                (_SEARCH_FILTERS_KEY, json.dumps(filters)),
+            )
+
+    def search_filter_options(self) -> dict:
+        """The current search filters together with all choices, for the GUI."""
+        return {
+            **self.search_filters(),
+            "slide_type_options": [{"key": key, "label": label}
+                                   for key, label in slide_types.SLIDE_TYPES.items()],
+            "orientation_options": [{"key": key, "label": label}
+                                    for key, label in ORIENTATIONS.items()],
+        }
+
+    def _allowed_slide_ids(self, filters: Optional[dict] = None) -> Optional[set]:
+        """Ids of slides passing the search `filters` (default: the stored ones).
+
+        None means every slide passes. Slides without a stored size or slide type
+        (not indexed or classified yet) are not excluded by that criterion.
+        """
+        if filters is None:
+            filters = self.search_filters()
+        else:
+            filters = self.validate_search_filters(filters.get("slide_types", ()),
+                                              filters.get("orientation"))
+        conditions, params = [], []
+        if set(filters["slide_types"]) != set(slide_types.SLIDE_TYPES):
+            types = filters["slide_types"]
+            conditions.append(f"(t.slide_type IS NULL OR t.slide_type IN "
+                              f"({','.join('?' * len(types))}))")
+            params += types
+        if filters["orientation"] == "landscape":
+            conditions.append("(s.width IS NULL OR s.height IS NULL OR s.width > s.height)")
+        elif filters["orientation"] == "portrait":
+            conditions.append("(s.width IS NULL OR s.height IS NULL OR s.height >= s.width)")
+        if not conditions:
+            return None
+        with self._conn_lock:
+            rows = self.conn.execute(
+                "SELECT s.id FROM slides s "
+                "LEFT JOIN slide_types t ON t.slide_id = s.id AND t.model = ? "
+                f"WHERE {' AND '.join(conditions)}",
+                [self.SLIDE_TYPE_MODEL] + params,
+            ).fetchall()
+        return {row["id"] for row in rows}
+
+    def classify_slide_types_pending(self, limit: Optional[int] = 500) -> int:
+        """Classify slides whose Clipstral image embedding has no current slide type.
+
+        Uses the stored image embeddings, so no rendering or embedding happens here.
+        Returns the number of slides classified.
+        """
+        if not slide_types.is_available() or slide_types.recently_failed(self.SLIDE_TYPE_MODEL):
+            return 0
+        with self._conn_lock:
+            rows = self.conn.execute(
+                "SELECT e.slide_id, e.source_key, e.vector "
+                "FROM slide_clipstral_image_embeddings e "
+                "LEFT JOIN slide_types t ON t.slide_id = e.slide_id "
+                "WHERE e.model = ? AND (t.slide_id IS NULL OR t.model != ? "
+                "OR t.source_key != e.source_key) ORDER BY e.slide_id LIMIT ?",
+                (self.CLIPSTRAL_MODEL, self.SLIDE_TYPE_MODEL, -1 if limit is None else limit),
+            ).fetchall()
+        if not rows:
+            return 0
+        # Inference runs outside the DB lock.
+        types = slide_types.classify(
+            [embeddings.unpack_vector(row["vector"]) for row in rows], self.SLIDE_TYPE_MODEL)
+        now = time.time()
+        with self._conn_lock, self.conn:
+            # Only store types for embeddings that did not change meanwhile.
+            current = {
+                (r["slide_id"], r["source_key"]) for r in self.conn.execute(
+                    "SELECT slide_id, source_key FROM slide_clipstral_image_embeddings "
+                    "WHERE model = ?", (self.CLIPSTRAL_MODEL,))
+            }
+            values = [(row["slide_id"], self.SLIDE_TYPE_MODEL, row["source_key"], slide_type, now)
+                      for row, slide_type in zip(rows, types)
+                      if (row["slide_id"], row["source_key"]) in current]
+            self.conn.executemany(
+                "INSERT INTO slide_types (slide_id, model, source_key, slide_type, updated_at) "
+                "VALUES (?, ?, ?, ?, ?) ON CONFLICT(slide_id) DO UPDATE SET "
+                "model=excluded.model, source_key=excluded.source_key, "
+                "slide_type=excluded.slide_type, updated_at=excluded.updated_at",
+                values,
+            )
+        return len(values)
 
     # -- semantic search --------------------------------------------------
     def enabled_embeddings(self) -> set:
@@ -416,8 +567,9 @@ class SlideProject:
     def _image_source_key(self, slide_id: int) -> Optional[str]:
         """Identify the rendered source, including changes to the .pptx file.
 
-        The trailing False (formerly the strip-layout flag) keeps keys of
-        existing projects valid.
+        The trailing True is the strip-layout flag: image embeddings are computed
+        from the grayscale strip-layout rendering. Vectors stored under the former
+        False key (full layout rendering) are therefore recomputed.
         """
         slide = self.slide(slide_id)
         if slide is None:
@@ -430,7 +582,7 @@ class SlideProject:
         except OSError:
             return None
         return repr((deck.pptx_path, stat.st_mtime_ns, stat.st_size,
-                     slide.index_in_deck, False))
+                     slide.index_in_deck, True))
 
     def _image_source_keys(self) -> dict:
         """Bulk `_image_source_key` for all slides: one query and one stat per deck.
@@ -455,15 +607,16 @@ class SlideProject:
             stat = stats[pptx_path]
             if stat is not None:
                 keys[row["id"]] = repr((pptx_path, stat.st_mtime_ns, stat.st_size,
-                                        row["index_in_deck"], False))
+                                        row["index_in_deck"], True))
         return keys
 
     def embed_clipstral_pending(self, limit: int = 20, stop_event=None) -> int:
         """Cache Clipstral embeddings of slide images and slide texts.
 
         One model embeds both modalities into a shared space; the vectors are
-        stored separately in `slide_clipstral_image_embeddings` (regular slide
-        rendering) and `slide_clipstral_text_embeddings`.
+        stored separately in `slide_clipstral_image_embeddings` (grayscale
+        strip-layout rendering, without master/layout decoration) and
+        `slide_clipstral_text_embeddings`.
         """
         if not clipstral_embeddings.is_available():
             return 0
@@ -506,7 +659,9 @@ class SlideProject:
                     print(f"Computing {label} embedding: {Path(deck.pptx_path).name}, "
                           f"slide {slide.index_in_deck + 1}")
                 try:
-                    with self.slide_image(row["id"]) as image:
+                    # Strip the layout so template decoration shared by many
+                    # slides does not dominate image similarity.
+                    with self.slide_image(row["id"], layout=False) as image:
                         vector = embed(image, model)
                 except embeddings.EmbeddingError:
                     # Model/dependency failures affect every slide; retry next pass.
@@ -532,10 +687,12 @@ class SlideProject:
         return count
 
     def _similar_cached(self, slide_id: int, clipstral: str,
-                        limit: Optional[int] = None) -> List[int]:
+                        limit: Optional[int] = None,
+                        allowed: Optional[set] = None) -> List[int]:
         """Slide ids ranked by cosine similarity within one embedding cache.
 
-        `clipstral` selects a Clipstral cache, "text" or "image".
+        `clipstral` selects a Clipstral cache, "text" or "image". Only slides in
+        `allowed` are ranked, unless it is None.
         """
         if clipstral == "image":
             table, model, image = ("slide_clipstral_image_embeddings",
@@ -561,38 +718,46 @@ class SlideProject:
             ).fetchall()
         if image:
             rows = [r for r in rows if r["source_key"] == keys.get(r["slide_id"])]
+        if allowed is not None:
+            rows = [r for r in rows if r["slide_id"] in allowed]
         order = embeddings.rank_by_cosine(target, [r["vector"] for r in rows], limit)
         return [rows[i]["slide_id"] for i in order]
 
     def similar_slide_ids(self, slide_id: int, top_k: Optional[int] = None,
-                          kinds: Optional[set] = None) -> List[int]:
+                          kinds: Optional[set] = None,
+                          filters: Optional[dict] = None) -> List[int]:
         """Ids of slides similar to `slide_id`, best first; all of them by default.
 
         Clipstral image matches come first, then slides found only by Clipstral
         text matches, without comparing scores from different embedding spaces.
-        Only the `kinds` of embeddings are used (default: the enabled ones).
+        Only the `kinds` of embeddings are used (default: the enabled ones), and
+        only slides passing the search `filters` (default: the stored ones).
         """
         if top_k is not None and top_k <= 0:
             return []
         kinds = self.enabled_embeddings() if kinds is None else set(kinds)
         if "clipstral" not in kinds:
             return []
-        visual = self._similar_cached(slide_id, "image", limit=top_k)
-        textual = self._similar_cached(slide_id, "text", limit=top_k)
+        allowed = self._allowed_slide_ids(filters)
+        visual = self._similar_cached(slide_id, "image", limit=top_k, allowed=allowed)
+        textual = self._similar_cached(slide_id, "text", limit=top_k, allowed=allowed)
         return list(dict.fromkeys(visual + textual))[:top_k]
 
     def similar_slides(self, slide_id: int, top_k: int = 16,
-                       kinds: Optional[set] = None) -> List[Slide]:
+                       kinds: Optional[set] = None,
+                       filters: Optional[dict] = None) -> List[Slide]:
         """The `top_k` most similar slides, as ranked by `similar_slide_ids`."""
-        slides = [self.slide(sid) for sid in self.similar_slide_ids(slide_id, top_k, kinds)]
+        slides = [self.slide(sid)
+                  for sid in self.similar_slide_ids(slide_id, top_k, kinds, filters)]
         return [s for s in slides if s is not None]
 
     def _rank_query(self, query_vector: List[float], table: str, model: str,
-                    image: bool, limit: Optional[int]) -> List[int]:
+                    image: bool, limit: Optional[int],
+                    allowed: Optional[set] = None) -> List[int]:
         """Slide ids in `table` ranked by cosine similarity to `query_vector`.
 
         For image-derived caches (`image`) only vectors whose source rendering
-        is current are used.
+        is current are used; only slides in `allowed` are ranked, unless it is None.
         """
         keys = self._image_source_keys() if image else None
         with self._conn_lock:
@@ -601,33 +766,40 @@ class SlideProject:
             ).fetchall()
         if keys is not None:
             rows = [r for r in rows if r["source_key"] == keys.get(r["slide_id"])]
+        if allowed is not None:
+            rows = [r for r in rows if r["slide_id"] in allowed]
         order = embeddings.rank_by_cosine(query_vector, [r["vector"] for r in rows], limit)
         return [rows[i]["slide_id"] for i in order]
 
     def search_semantic(self, query: str, top_k: int = 20,
-                        kinds: Optional[set] = None) -> List[Slide]:
+                        kinds: Optional[set] = None,
+                        filters: Optional[dict] = None) -> List[Slide]:
         """The `top_k` best semantic matches, as ranked by `semantic_slide_ids`."""
-        slides = [self.slide(sid) for sid in self.semantic_slide_ids(query, top_k, kinds)]
+        slides = [self.slide(sid)
+                  for sid in self.semantic_slide_ids(query, top_k, kinds, filters)]
         return [s for s in slides if s is not None]
 
     def semantic_slide_ids(self, query: str, top_k: Optional[int] = None,
-                           kinds: Optional[set] = None) -> List[int]:
+                           kinds: Optional[set] = None,
+                           filters: Optional[dict] = None) -> List[int]:
         """Ids of embedded slides by semantic match to `query`, best first; all by default.
 
         Searches every cache of the `kinds` (default: the enabled ones) that can
         be matched against a text query. Rankings from different caches are
         merged by reciprocal rank fusion, as their scores are not comparable.
+        Only slides passing the search `filters` (default: the stored ones) are ranked.
         """
         kinds = self.enabled_embeddings() if kinds is None else set(kinds)
         rankings = []
         if "clipstral" in kinds:
             query_vector = clipstral_embeddings.embed_text(query, self.CLIPSTRAL_MODEL)
+            allowed = self._allowed_slide_ids(filters)
             rankings.append(self._rank_query(
                 query_vector, "slide_clipstral_image_embeddings", self.CLIPSTRAL_MODEL,
-                True, top_k))
+                True, top_k, allowed))
             rankings.append(self._rank_query(
                 query_vector, "slide_clipstral_text_embeddings", self.CLIPSTRAL_MODEL,
-                False, top_k))
+                False, top_k, allowed))
         if not rankings:
             raise embeddings.EmbeddingError(
                 "No embedding that supports semantic search is enabled. "

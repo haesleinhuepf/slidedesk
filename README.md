@@ -71,10 +71,13 @@ slidedesk /path/to/folder --scan-only --scan-interval 5
 SlideDesk downloads models from Hugging Face on first use, to run them locally
 Hence, it does not need an API key or an OpenAI-compatible server.
 
-* Slide texts and slide images are embedded with [mistralai/Mistral-Multimodal-Embed-1B](https://huggingface.co/mistralai/Mistral-Multimodal-Embed-1B) ("Clipstral"). One model maps text and images into the same space; the text and image vectors are stored separately. Thanks to this, you can search for terms
+* Slide texts and slide images are embedded with [mistralai/Mistral-Multimodal-Embed-1B](https://huggingface.co/mistralai/Mistral-Multimodal-Embed-1B) ("Clipstral"). One model maps text and images into the same space; the text and image vectors are stored separately. Slide images are embedded from a grayscale rendering with the slide master/layout stripped, so shared template decoration does not dominate image similarity. Thanks to this, you can search for terms
 such as "image filtering" and it may find slides about "image processing", too. Its model code is downloaded from Hugging Face (`trust_remote_code`), pinned to a reviewed revision (`REVISION` in `clipstral_embeddings.py`).
 
-The background worker stores vectors in `slidedesk.db`. 
+* Slides are classified as title, content, exercise/quiz or other slides with [haesleinhuepf/slidedesk-slide-type-classifier](https://huggingface.co/haesleinhuepf/slidedesk-slide-type-classifier), a small network that reads the stored Clipstral image embedding of a slide. It is downloaded at startup, after the Clipstral model, and pinned to a revision (`REVISION` in `slide_types.py`).
+
+The background worker stores vectors and slide types in `slidedesk.db`. Slide sizes
+are stored while indexing; decks indexed by older versions get them at the next scan.
 
 With `--no-scan`, embeddings are not computed.
 
@@ -88,6 +91,13 @@ being built or unavailable.
 
 Both show the best matches first; scrolling down to the end of the list loads
 further matches.
+
+The search settings (gear button next to the search box) choose which slides are
+searched, for keyword search, semantic search and similar slides alike: the slide
+types (by default content and exercise/quiz slides) and the orientation (all,
+landscape or portrait slides; by default landscape slides, wider than high).
+Slides that are not classified yet, or whose size is not known yet, are not
+excluded by that criterion.
 
 ## Similar and related projects
 

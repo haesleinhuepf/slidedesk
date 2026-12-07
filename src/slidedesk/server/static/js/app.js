@@ -1613,6 +1613,29 @@
     note.hidden = settings.indexing;
     note.textContent = settings.indexing ? "" : "Background indexing is disabled (--no-scan): "
       + "newly enabled embeddings are not computed, only existing ones are used.";
+    const filters = settings.search_filters;
+    renderSettingsChoices("slide-type-settings-list", "checkbox", "slide-type",
+      filters.slide_type_options, (key) => filters.slide_types.includes(key));
+    renderSettingsChoices("orientation-settings-list", "radio", "orientation",
+      filters.orientation_options, (key) => key === filters.orientation);
+  }
+
+  function renderSettingsChoices(listId, type, name, options, isChecked) {
+    const list = document.getElementById(listId);
+    list.querySelectorAll(".settings-choice").forEach((el) => el.remove());
+    options.forEach((item) => {
+      const option = document.createElement("label");
+      option.className = "settings-choice";
+      const input = document.createElement("input");
+      input.type = type;
+      input.name = name;
+      input.value = item.key;
+      input.checked = isChecked(item.key);
+      const label = document.createElement("span");
+      label.textContent = item.label;
+      option.append(input, label);
+      list.append(option);
+    });
   }
 
   async function openEmbeddingSettings() {
@@ -1640,6 +1663,15 @@
       document.querySelectorAll("#embedding-settings-list input[type=checkbox]:checked"),
       (checkbox) => checkbox.value,
     );
+    const slideTypes = Array.from(
+      document.querySelectorAll("#slide-type-settings-list input[type=checkbox]:checked"),
+      (checkbox) => checkbox.value,
+    );
+    const orientationInput = document.querySelector("#orientation-settings-list input[type=radio]:checked");
+    if (!slideTypes.length) {
+      status.textContent = "Select at least one slide type.";
+      return;
+    }
     const saveButton = document.getElementById("embedding-settings-save");
     saveButton.disabled = true;
     status.textContent = "Saving…";
@@ -1647,7 +1679,11 @@
       const res = await fetch("/api/embeddings/settings", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ enabled }),
+        body: JSON.stringify({
+          enabled,
+          slide_types: slideTypes,
+          ...(orientationInput ? { orientation: orientationInput.value } : {}),
+        }),
       });
       const settings = await res.json();
       if (!res.ok) throw new Error(settings.error || "request failed");
