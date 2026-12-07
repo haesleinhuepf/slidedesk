@@ -437,7 +437,8 @@ def create_app(project: SlideProject, *, scan_enabled: bool = True, on_shutdown=
 
     def embedding_settings_json():
         # Without background scanning (--no-scan), newly enabled embeddings are not computed.
-        return {"embeddings": project.embedding_settings(), "indexing": scan_enabled}
+        return {"embeddings": project.embedding_settings(), "indexing": scan_enabled,
+                "search_filters": project.search_filter_options()}
 
     @app.get("/api/embeddings/settings")
     def api_embedding_settings():
@@ -445,12 +446,34 @@ def create_app(project: SlideProject, *, scan_enabled: bool = True, on_shutdown=
 
     @app.put("/api/embeddings/settings")
     def api_embedding_settings_update():
+        """Update the enabled embeddings and/or the search filters.
+
+        `enabled`, `slide_types` and `orientation` are each optional; omitted
+        settings are kept. Nothing is stored if any given value is invalid.
+        """
         body = request.get_json(silent=True)
-        enabled = body.get("enabled") if isinstance(body, dict) else None
-        if not isinstance(enabled, list) or not all(isinstance(k, str) for k in enabled):
+        if not isinstance(body, dict) or not {"enabled", "slide_types", "orientation"} & set(body):
+            return jsonify({"error": "expected enabled, slide_types and/or orientation"}), 400
+        enabled = body.get("enabled")
+        if "enabled" in body and (not isinstance(enabled, list)
+                                  or not all(isinstance(k, str) for k in enabled)):
             return jsonify({"error": "enabled must be a list of embedding names"}), 400
+        types = body.get("slide_types")
+        if "slide_types" in body and (not isinstance(types, list)
+                                      or not all(isinstance(k, str) for k in types)):
+            return jsonify({"error": "slide_types must be a list of slide type names"}), 400
+        orientation = body.get("orientation")
+        if "orientation" in body and not isinstance(orientation, str):
+            return jsonify({"error": "orientation must be a string"}), 400
         try:
-            project.set_enabled_embeddings(enabled)
+            current = project.search_filters()
+            # Validate everything before storing anything.
+            project.validate_search_filters(current["slide_types"] if types is None else types,
+                                       current["orientation"] if orientation is None else orientation)
+            if enabled is not None:
+                project.set_enabled_embeddings(enabled)
+            if types is not None or orientation is not None:
+                project.set_search_filters(types, orientation)
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 400
         return jsonify(embedding_settings_json())

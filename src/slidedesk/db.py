@@ -4,7 +4,7 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -52,6 +52,15 @@ CREATE TABLE IF NOT EXISTS slide_clipstral_image_embeddings (
     updated_at REAL NOT NULL
 );
 
+-- Slide type predicted from the image embedding with the same `source_key`.
+CREATE TABLE IF NOT EXISTS slide_types (
+    slide_id INTEGER PRIMARY KEY REFERENCES slides(id) ON DELETE CASCADE,
+    model TEXT NOT NULL,
+    source_key TEXT NOT NULL,
+    slide_type TEXT NOT NULL,
+    updated_at REAL NOT NULL
+);
+
 CREATE VIRTUAL TABLE IF NOT EXISTS slides_fts USING fts5(
     text,
     content='slides',
@@ -96,6 +105,10 @@ def connect(db_path: Path) -> sqlite3.Connection:
         conn.execute("ALTER TABLE slides ADD COLUMN user_hidden INTEGER")
     if "source_slide_id" not in columns:
         conn.execute("ALTER TABLE slides ADD COLUMN source_slide_id INTEGER")
+    # Slide size in EMU; NULL until the deck is (re)scanned.
+    for column in ("width", "height"):
+        if column not in columns:
+            conn.execute(f"ALTER TABLE slides ADD COLUMN {column} INTEGER")
     # Mixed (VLM description) embeddings were removed; drop their cache.
     conn.execute("DROP TABLE IF EXISTS slide_mixed_embeddings")
     # CLIP image embeddings were removed; drop their caches.

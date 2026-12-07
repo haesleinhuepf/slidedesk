@@ -51,9 +51,13 @@ class Slide:
     visible_pdf_page: Optional[int]
     hidden: bool
     text: str
+    # Slide size in EMU, None if not indexed yet.
+    width: Optional[int] = None
+    height: Optional[int] = None
 
     @classmethod
     def from_row(cls, row) -> "Slide":
+        keys = row.keys()
         return cls(
             id=row["id"],
             deck_id=row["deck_id"],
@@ -61,4 +65,6 @@ class Slide:
             visible_pdf_page=row["visible_pdf_page"],
             hidden=bool(row["hidden"]),
             text=row["text"],
+            width=row["width"] if "width" in keys else None,
+            height=row["height"] if "height" in keys else None,
         )

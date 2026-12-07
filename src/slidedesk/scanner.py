@@ -51,6 +51,8 @@ def _index_slides(conn, deck_id: int, pptx_path: Path, prs=None) -> None:
         )
     }
     conn.execute("DELETE FROM slides WHERE deck_id = ?", (deck_id,))
+    # All slides of a deck share the presentation's slide size (EMU).
+    width, height = prs.slide_width, prs.slide_height
     visible_counter = 0
     rows = []
     for idx, slide in enumerate(prs.slides):
@@ -65,12 +67,24 @@ def _index_slides(conn, deck_id: int, pptx_path: Path, prs=None) -> None:
         user_hidden = overrides.get(slide.slide_id, legacy_overrides.get(idx))
         rows.append((deck_id, idx, visible_page,
                      int(hidden) if user_hidden is None else user_hidden,
-                     text, user_hidden, slide.slide_id))
+                     text, user_hidden, slide.slide_id, width, height))
     conn.executemany(
         "INSERT INTO slides (deck_id, index_in_deck, visible_pdf_page, hidden, text, "
-        "user_hidden, source_slide_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        "user_hidden, source_slide_id, width, height) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         rows,
     )
+
+
+def _store_slide_size(project: "SlideProject", deck_id: int, pptx_path: Path) -> None:
+    """Fill in the slide size of a deck indexed before sizes were stored."""
+    # Load the file outside the DB lock, so readers are not blocked meanwhile.
+    prs = Presentation(str(pptx_path))
+    with project._conn_lock, project.conn as conn:
+        conn.execute(
+            "UPDATE slides SET width = ?, height = ? "
+            "WHERE deck_id = ? AND (width IS NULL OR height IS NULL)",
+            (prs.slide_width, prs.slide_height, deck_id),
+        )
 
 
 def scan_once(
@@ -109,6 +123,11 @@ def _scan_once(
         known = {
             row["pptx_path"]: (row["pptx_mtime"], row["load_failed"])
             for row in conn.execute("SELECT pptx_path, pptx_mtime, load_failed FROM decks")
+        }
+        # Decks indexed before slide sizes were stored.
+        missing_size = {
+            row["deck_id"] for row in conn.execute(
+                "SELECT DISTINCT deck_id FROM slides WHERE width IS NULL OR height IS NULL")
         }
     candidates = []
     for pptx_path in _iter_pptx_files(root):
@@ -199,6 +218,12 @@ def _scan_once(
             if stop_event and stop_event.is_set():
                 break
 
+        if not needs_reindex and row is not None and row["id"] in missing_size:
+            try:
+                _store_slide_size(project, row["id"], pptx_path)
+            except Exception as exc:
+                log.warning("Could not read the slide size of %s: %s", rel_pptx, exc)
+
         with project._conn_lock, conn:
             if row is None:
                 cur = conn.execute(
@@ -272,6 +297,12 @@ class BackgroundScanner:
                 log.warning("Background image embeddings failed: %s", exc)
                 self._stop_event.wait(max(60.0, self.interval))
                 continue
+            try:
+                # Uses stored image embeddings only, so it runs even if Clipstral is disabled.
+                count += self.project.classify_slide_types_pending()
+            except Exception as exc:
+                # The classifier retries loading on its own schedule; keep embedding.
+                log.warning("Slide type classification failed: %s", exc)
             if count == 0:
                 self._stop_event.wait(self.interval)
 

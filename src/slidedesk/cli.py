@@ -12,7 +12,7 @@ import webbrowser
 
 import click
 
-from . import clipstral_embeddings
+from . import clipstral_embeddings, slide_types
 from .project import SlideProject
 
 
@@ -60,6 +60,24 @@ def _preload_clipstral(project: SlideProject) -> None:
     except Exception as exc:
         # The server still works; searches retry loading the model on demand.
         logging.getLogger(__name__).warning("Could not preload the Clipstral model: %s", exc)
+
+
+def _preload_slide_type_classifier(project: SlideProject) -> None:
+    """Download and load the slide type classifier, then classify already embedded slides.
+
+    Classification only reads stored image embeddings, so it is quick and also
+    covers projects opened with --no-scan.
+    """
+    try:
+        if not slide_types.is_available():
+            return
+        print("Loading slide type classifier...")
+        slide_types.preload(project.SLIDE_TYPE_MODEL)
+        while project.classify_slide_types_pending() > 0:
+            pass
+    except Exception as exc:
+        # Search still works; slides without a type are not filtered by type.
+        logging.getLogger(__name__).warning("Could not load the slide type classifier: %s", exc)
 
 
 def _run_scan_only(folder: str, scan_interval: float) -> None:
@@ -121,6 +139,7 @@ def main(folder: str, host: str, port: int, no_browser: bool, scan_interval: flo
     # After starting the scan subprocess, so both start up in parallel.
     if _preload_torch():
         _preload_clipstral(project)
+        _preload_slide_type_classifier(project)
 
     app = create_app(
         project,

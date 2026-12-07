@@ -49,7 +49,7 @@ def test_text_and_image_vectors_are_stored_separately(project):
     assert project.embed_clipstral_pending() == 0
     assert count(project, "slide_clipstral_image_embeddings") == 3
     assert count(project, "slide_clipstral_text_embeddings") == 2
-    assert project.layouts == [True] * 3
+    assert project.layouts == [False] * 3
     clipstral_embeddings.embed_text.assert_any_call("text 1", clipstral_embeddings.MODEL)
     status = project.embedding_status()
     assert status["clipstral_image"] == {"available": True, "enabled": True, "total": 3, "embedded": 3}
@@ -181,8 +181,9 @@ def test_bulk_source_keys_match_single_lookup(tmp_path):
         expected = {sid: key for sid, key in expected.items() if key is not None}
         assert len(expected) == 6
         assert project._image_source_keys() == expected
-        # The key format is unchanged, so cached vectors of existing projects stay valid.
-        assert all(key.endswith(", False)") for key in expected.values())
+        # Keys carry the strip-layout flag, so vectors computed from full-layout
+        # renderings (flag False) in existing projects are recomputed.
+        assert all(key.endswith(", True)") for key in expected.values())
     finally:
         project.close()
 

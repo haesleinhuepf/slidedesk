@@ -156,6 +156,10 @@ html, body {
 .embedding-option-label { font-size: 14px; }
 .embedding-option-description { grid-column: 2; color: var(--muted); font-size: 12px; margin-top: 2px; }
 .embedding-option.unavailable { opacity: 0.55; }
+.settings-section-title { margin: 16px 0 6px; font-size: 14px; font-weight: 600; }
+.settings-choice-list { margin: 0 0 12px; padding: 0; border: 0; display: flex; flex-wrap: wrap; gap: 4px 16px; }
+.settings-choice-list legend { width: 100%; margin-bottom: 4px; padding: 0; color: var(--muted); font-size: 13px; }
+.settings-choice { display: flex; align-items: center; gap: 8px; padding: 8px 4px; cursor: pointer; }
 #embedding-settings-status { margin-right: auto; color: var(--muted); font-size: 12px; }
 .visually-hidden {
   position: absolute;
